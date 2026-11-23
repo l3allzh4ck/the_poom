@@ -3,6 +3,7 @@
 
 #include "Arduboy2.h"
 
+#include <atomic>
 #include <string.h>
 
 #include "esp_attr.h"
@@ -24,6 +25,10 @@ EXT_RAM_BSS_ATTR static bool s_display_shadow_valid;
 static int16_t s_cursor_x = 0;
 static int16_t s_cursor_y = 0;
 static uint8_t s_text_size = 1;
+#if CONFIG_IDF_TARGET_ESP32C5
+static std::atomic<poom_battery_display_mode_t> s_battery_display{POOM_BATTERY_DISPLAY_PERCENTAGE};
+static bool s_inverted;
+#endif
 static int8_t s_x_shift = (int8_t)POOM_ARDUBOY_OLED_X_SHIFT;
 
 /* 3x5 font: digits, upper-case ASCII letters and the punctuation used by
@@ -207,6 +212,62 @@ static void flush_changed_page_(int page, const uint8_t *page_data)
     }
 }
 
+#if CONFIG_IDF_TARGET_ESP32C5
+static const uint8_t *compose_battery_(const uint8_t *page, uint8_t *transmit)
+{
+    static const uint8_t unknown_percentage[] = {0, 0x02, 0x01, 0x51, 0x09, 0x06, 0};
+    /* The outline contains a question mark to distinguish unknown from 0%. */
+    static const uint8_t unknown_icon[] = {
+        0, 0x7F, 0x41, 0x45, 0x43, 0x6B, 0x47, 0x41, 0x7F, 0x1C, 0,
+    };
+
+    const uint8_t *stamp = unknown_percentage;
+    size_t width = sizeof(unknown_percentage);
+    switch (s_battery_display.load(std::memory_order_relaxed)) {
+        case POOM_BATTERY_DISPLAY_PERCENTAGE:
+            break;
+        case POOM_BATTERY_DISPLAY_ICON:
+            stamp = unknown_icon;
+            width = sizeof(unknown_icon);
+            break;
+        default:
+            return page;
+    }
+
+    const size_t start = ARDUBOY_WIDTH - width;
+    /* Legacy screens may use this corner for controls or status. A solid
+     * background reserves the corner; keep existing content visible otherwise. */
+    const uint8_t background = page[start];
+    if (background != 0x00 && background != 0xFF) return page;
+    for (size_t x = start + 1; x < ARDUBOY_WIDTH; ++x) {
+        if (page[x] != background) return page;
+    }
+
+    if (page != transmit) memcpy(transmit, page, ARDUBOY_WIDTH);
+    const uint8_t polarity = s_inverted ? 0xFF : 0x00;
+    for (size_t x = 0; x < width; ++x) {
+        transmit[start + x] = stamp[x] ^ polarity;
+    }
+    return transmit;
+}
+#endif
+
+static void display_(bool show_battery)
+{
+    uint8_t shifted[ARDUBOY_WIDTH];
+    for (int page = 0; page < ARDUBOY_HEIGHT / 8; ++page)
+    {
+        const uint8_t *data = flush_page_shifted_(page, shifted);
+#if CONFIG_IDF_TARGET_ESP32C5
+        if (page == 0 && show_battery) data = compose_battery_(data, shifted);
+#else
+        (void)show_battery;
+#endif
+        flush_changed_page_(page, data);
+    }
+    s_display_shadow_valid = true;
+}
+
 extern "C" {
 
 void poom_arduboy_set_x_shift(int8_t shift)
@@ -231,6 +292,9 @@ void poom_arduboy_begin(void)
     (void)i2c_register_device((uint8_t)OLED_I2C_ADDRESS_DEFAULT);
 
     oled_driver_init(&s_dev, ARDUBOY_WIDTH, ARDUBOY_HEIGHT);
+#if CONFIG_IDF_TARGET_ESP32C5
+    s_inverted = false;
+#endif
     s_display_shadow_valid = false;
     poom_arduboy_clear();
     poom_arduboy_display();
@@ -244,19 +308,30 @@ void poom_arduboy_clear(void)
     s_text_size = 1;
 }
 
+void poom_arduboy_set_battery_display(poom_battery_display_mode_t mode)
+{
+#if CONFIG_IDF_TARGET_ESP32C5
+    s_battery_display.store(mode, std::memory_order_relaxed);
+#else
+    (void)mode;
+#endif
+}
+
 void poom_arduboy_display(void)
 {
-    uint8_t shifted[ARDUBOY_WIDTH];
-    const int pages = (ARDUBOY_HEIGHT / 8);
-    for (int page = 0; page < pages; page++)
-    {
-        flush_changed_page_(page, flush_page_shifted_(page, shifted));
-    }
-    s_display_shadow_valid = true;
+    display_(true);
+}
+
+void poom_arduboy_display_fullscreen(void)
+{
+    display_(false);
 }
 
 void poom_arduboy_invert(bool inverted)
 {
+#if CONFIG_IDF_TARGET_ESP32C5
+    s_inverted = inverted;
+#endif
     const uint8_t command = inverted ? OLED_CMD_DISPLAY_INVERT : OLED_CMD_DISPLAY_NORMAL;
     oled_transport_send_commands(&s_dev, &command, 1U);
 }

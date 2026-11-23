@@ -33,7 +33,17 @@
 extern "C" {
 #endif
 
+typedef enum {
+    POOM_BATTERY_DISPLAY_PERCENTAGE = 0,
+    POOM_BATTERY_DISPLAY_ICON,
+    POOM_BATTERY_DISPLAY_OFF,
+    POOM_BATTERY_DISPLAY_COUNT,
+} poom_battery_display_mode_t;
+
 // Lower-level C API (usable from C and C++).
+void poom_arduboy_set_battery_display(poom_battery_display_mode_t mode);
+/* Present a fullscreen frame without the battery overlay. */
+void poom_arduboy_display_fullscreen(void);
 void poom_arduboy_begin(void);
 void poom_arduboy_clear(void);
 void poom_arduboy_display(void);

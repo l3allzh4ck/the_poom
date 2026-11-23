@@ -41,6 +41,15 @@ From `include/Arduboy2.h` (C API):
 - `poom_arduboy_display`
   - Flushes the framebuffer to the OLED. The first frame is complete; later
     frames send only changed page spans, as in `poom-arduino`.
+  - On ESP32-C5, the battery overlay uses the top-right corner when its pixels
+    form a solid black or white background. The overlay is composed into the
+    transmitted page after horizontal alignment.
+- `poom_arduboy_set_battery_display`
+  - Applies the Settings selection on the next frame. Percentage mode shows
+    `?` and Icon mode shows a battery with a question mark while telemetry is
+    unavailable. Off hides the overlay.
+- `poom_arduboy_display_fullscreen`
+  - Presents a frame with the whole display available to the caller.
 - `poom_arduboy_invert`, `poom_arduboy_set_contrast`,
   `poom_arduboy_set_display_enabled`
   - Direct SH1106 panel controls. The `Arduboy2` wrapper exposes these as

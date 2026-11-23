@@ -139,6 +139,7 @@ typedef enum
     POOM_MENU_SCREEN_RESET_CONFIRM,
     POOM_MENU_SCREEN_POWER_ERROR,
     POOM_MENU_SCREEN_SLEEP_TIME,
+    POOM_MENU_SCREEN_BATTERY_DISPLAY,
 } poom_menu_screen_t;
 
 typedef void (*poom_menu_action_fn)(void);
@@ -173,8 +174,17 @@ static volatile uint8_t s_reorder_pick = 0;
 static bool s_reorder_from_settings = false;
 
 #if CONFIG_IDF_TARGET_ESP32C5
-#define POOM_MENU_SLEEP_NVS_NAMESPACE "poom_power"
+#define POOM_MENU_POWER_NVS_NAMESPACE "poom_power"
+#define POOM_MENU_BATTERY_DISPLAY_NVS_KEY "battery_display"
 #define POOM_MENU_SLEEP_NVS_KEY       "sleep_secs"
+static const char *const s_battery_display_labels[] = {
+    [POOM_BATTERY_DISPLAY_PERCENTAGE] = "PERCENTAGE",
+    [POOM_BATTERY_DISPLAY_ICON] = "ICON",
+    [POOM_BATTERY_DISPLAY_OFF] = "OFF",
+};
+static uint8_t s_battery_display_mode = POOM_BATTERY_DISPLAY_PERCENTAGE;
+static volatile uint8_t s_battery_display_selected = POOM_BATTERY_DISPLAY_PERCENTAGE;
+static volatile bool s_battery_display_save_error;
 static uint32_t s_sleep_timeout_seconds = 0U;
 static uint32_t s_last_menu_activity_ms = 0U;
 #endif
@@ -216,7 +226,7 @@ static void power_load_timeout_(void)
     nvs_handle_t handle = 0;
     uint32_t timeout = 0U;
 
-    if((nvs_open(POOM_MENU_SLEEP_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) &&
+    if((nvs_open(POOM_MENU_POWER_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) &&
        (nvs_get_u32(handle, POOM_MENU_SLEEP_NVS_KEY, &timeout) == ESP_OK))
     {
         /* Only supported choices are accepted if stale NVS data is present. */
@@ -236,7 +246,7 @@ static void power_load_timeout_(void)
 static void power_save_timeout_(void)
 {
     nvs_handle_t handle;
-    if(nvs_open(POOM_MENU_SLEEP_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK)
+    if(nvs_open(POOM_MENU_POWER_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK)
     {
         (void)nvs_set_u32(handle, POOM_MENU_SLEEP_NVS_KEY, s_sleep_timeout_seconds);
         (void)nvs_commit(handle);
@@ -755,6 +765,51 @@ static void action_btn_sound_toggle_(void)
 }
 
 #if CONFIG_IDF_TARGET_ESP32C5
+static void battery_display_load_(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(POOM_MENU_POWER_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK)
+    {
+        uint8_t mode;
+        if (nvs_get_u8(handle, POOM_MENU_BATTERY_DISPLAY_NVS_KEY, &mode) == ESP_OK &&
+            mode < POOM_BATTERY_DISPLAY_COUNT)
+        {
+            s_battery_display_mode = mode;
+        }
+        nvs_close(handle);
+    }
+    poom_arduboy_set_battery_display(s_battery_display_mode);
+}
+
+static bool battery_display_save_(uint8_t mode)
+{
+    if (mode == s_battery_display_mode) return true;
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(POOM_MENU_POWER_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK)
+    {
+        err = nvs_set_u8(handle, POOM_MENU_BATTERY_DISPLAY_NVS_KEY, mode);
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE("poom_menu", "Battery display save failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    s_battery_display_mode = mode;
+    poom_arduboy_set_battery_display(mode);
+    return true;
+}
+
+static void action_battery_display_(void)
+{
+    s_battery_display_selected = s_battery_display_mode;
+    s_battery_display_save_error = false;
+    s_screen = POOM_MENU_SCREEN_BATTERY_DISPLAY;
+}
+
 /** Opens the combined timeout and manual deep-sleep controls. */
 static void action_sleep_(void)
 {
@@ -1293,6 +1348,7 @@ static const poom_menu_item_t s_apps_settings[] = {
     {"SD", action_files_},
 #if CONFIG_IDF_TARGET_ESP32C5
     {"SLEEP", action_sleep_},
+    {"BATTERY DISPLAY", action_battery_display_},
 #endif
 };
 
@@ -1346,8 +1402,16 @@ static void menu_order_load_(void)
         menu_order_defaults_(mode);
         if (ok && s_submenus[mode].count <= MENU_MAX_ITEMS) {
             size_t n = s_submenus[mode].count;
-            if (nvs_get_blob(h, s_order_keys[mode], s_order[mode], &n) != ESP_OK ||
-                n != s_submenus[mode].count || !menu_order_valid_(mode))
+            const esp_err_t err = nvs_get_blob(h, s_order_keys[mode], s_order[mode], &n);
+#if CONFIG_IDF_TARGET_ESP32C5
+            /* Battery Display is appended to the existing Settings order. */
+            if (err == ESP_OK && mode == MENU_ORDER_MODES - 1 && n + 1 == s_submenus[mode].count)
+            {
+                s_order[mode][n] = (uint8_t)n;
+                ++n;
+            }
+#endif
+            if (err != ESP_OK || n != s_submenus[mode].count || !menu_order_valid_(mode))
                 menu_order_defaults_(mode);
         }
     }
@@ -1835,6 +1899,28 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
 #if CONFIG_IDF_TARGET_ESP32C5
     power_reset_idle_();
 
+    if (s_screen == POOM_MENU_SCREEN_BATTERY_DISPLAY)
+    {
+        if (ev.button == BUTTON_B)
+        {
+            s_screen = POOM_MENU_SCREEN_SUBMENU;
+        }
+        else if (ev.button == BUTTON_UP || ev.button == BUTTON_DOWN)
+        {
+            s_battery_display_selected = wrap_index_(s_battery_display_selected,
+                ev.button == BUTTON_UP ? -1 : 1, POOM_BATTERY_DISPLAY_COUNT);
+            s_battery_display_save_error = false;
+        }
+        else if (ev.button == BUTTON_A)
+        {
+            if (battery_display_save_(s_battery_display_selected))
+                s_screen = POOM_MENU_SCREEN_SUBMENU;
+            else
+                s_battery_display_save_error = true;
+        }
+        return;
+    }
+
     if (s_screen == POOM_MENU_SCREEN_SLEEP_TIME)
     {
         if (ev.button == BUTTON_B)
@@ -1984,6 +2070,31 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
     }
 }
 
+#if CONFIG_IDF_TARGET_ESP32C5
+static void render_battery_display_(void)
+{
+    const uint8_t selected = s_battery_display_selected;
+    poom_arduboy_clear();
+    draw_header_("BATTERY DISPLAY");
+    for (uint8_t i = 0; i < POOM_BATTERY_DISPLAY_COUNT; ++i)
+    {
+        const int16_t y = 15 + 12 * i;
+        if (i == selected)
+        {
+            poom_arduboy_fill_rect(0, y - 1, ARDUBOY_WIDTH, 9, WHITE);
+            draw_text_(2, y, s_battery_display_labels[i], BLACK, WHITE);
+        }
+        else
+        {
+            draw_text_(2, y, s_battery_display_labels[i], WHITE, BLACK);
+        }
+    }
+    draw_text_(2, 47, "BATTERY UNAVAILABLE", WHITE, BLACK);
+    draw_footer_(s_battery_display_save_error ? "SAVE FAILED" : "A SAVE", "B BACK");
+    poom_arduboy_display();
+}
+#endif
+
 // ==============================================================
 // Task
 // ==============================================================
@@ -2034,6 +2145,10 @@ static void menu_task_(void *arg)
         {
             render_power_error_();
         }
+        else if (s_screen == POOM_MENU_SCREEN_BATTERY_DISPLAY)
+        {
+            render_battery_display_();
+        }
         else if (s_screen == POOM_MENU_SCREEN_SLEEP_TIME)
         {
             render_sleep_time_();
@@ -2062,12 +2177,16 @@ void app_poom_menu_principal(void)
     }
     started = true;
 
+    menu_order_load_();
+#if CONFIG_IDF_TARGET_ESP32C5
+    battery_display_load_();
+#endif
+
     poom_arduboy_begin();
 
     poom_led_rainbow_init();
 
     poom_button_sound_init();
-    menu_order_load_();
     update_btn_sound_label_();
 #if CONFIG_IDF_TARGET_ESP32C5
     power_load_timeout_();
