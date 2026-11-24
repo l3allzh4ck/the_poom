@@ -1587,7 +1587,7 @@ static void render_main_(void)
     poom_arduboy_set_cursor(84, 57);
     (void)poom_arduboy_print("SELECT");
 
-    poom_arduboy_display();
+    poom_arduboy_display_with_battery();
 }
 
 /**

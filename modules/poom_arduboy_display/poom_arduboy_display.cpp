@@ -212,8 +212,11 @@ static void flush_changed_page_(int page, const uint8_t *page_data)
     }
 }
 
+enum class BatteryOverlay { AvailableCorner, ReservedCorner, Hidden };
+
 #if CONFIG_IDF_TARGET_ESP32C5
-static const uint8_t *compose_battery_(const uint8_t *page, uint8_t *transmit)
+static const uint8_t *compose_battery_(const uint8_t *page, uint8_t *transmit,
+                                       BatteryOverlay overlay)
 {
     static const uint8_t unknown_percentage[] = {0, 0x02, 0x01, 0x51, 0x09, 0x06, 0};
     /* The outline contains a question mark to distinguish unknown from 0%. */
@@ -237,10 +240,12 @@ static const uint8_t *compose_battery_(const uint8_t *page, uint8_t *transmit)
     const size_t start = ARDUBOY_WIDTH - width;
     /* Legacy screens may use this corner for controls or status. A solid
      * background reserves the corner; keep existing content visible otherwise. */
-    const uint8_t background = page[start];
-    if (background != 0x00 && background != 0xFF) return page;
-    for (size_t x = start + 1; x < ARDUBOY_WIDTH; ++x) {
-        if (page[x] != background) return page;
+    if (overlay == BatteryOverlay::AvailableCorner) {
+        const uint8_t background = page[start];
+        if (background != 0x00 && background != 0xFF) return page;
+        for (size_t x = start + 1; x < ARDUBOY_WIDTH; ++x) {
+            if (page[x] != background) return page;
+        }
     }
 
     if (page != transmit) memcpy(transmit, page, ARDUBOY_WIDTH);
@@ -252,16 +257,17 @@ static const uint8_t *compose_battery_(const uint8_t *page, uint8_t *transmit)
 }
 #endif
 
-static void display_(bool show_battery)
+static void display_(BatteryOverlay overlay)
 {
     uint8_t shifted[ARDUBOY_WIDTH];
     for (int page = 0; page < ARDUBOY_HEIGHT / 8; ++page)
     {
         const uint8_t *data = flush_page_shifted_(page, shifted);
 #if CONFIG_IDF_TARGET_ESP32C5
-        if (page == 0 && show_battery) data = compose_battery_(data, shifted);
+        if (page == 0 && overlay != BatteryOverlay::Hidden)
+            data = compose_battery_(data, shifted, overlay);
 #else
-        (void)show_battery;
+        (void)overlay;
 #endif
         flush_changed_page_(page, data);
     }
@@ -319,12 +325,17 @@ void poom_arduboy_set_battery_display(poom_battery_display_mode_t mode)
 
 void poom_arduboy_display(void)
 {
-    display_(true);
+    display_(BatteryOverlay::AvailableCorner);
+}
+
+void poom_arduboy_display_with_battery(void)
+{
+    display_(BatteryOverlay::ReservedCorner);
 }
 
 void poom_arduboy_display_fullscreen(void)
 {
-    display_(false);
+    display_(BatteryOverlay::Hidden);
 }
 
 void poom_arduboy_invert(bool inverted)

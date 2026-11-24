@@ -48,6 +48,9 @@ From `include/Arduboy2.h` (C API):
   - Applies the Settings selection on the next frame. Percentage mode shows
     `?` and Icon mode shows a battery with a question mark while telemetry is
     unavailable. Off hides the overlay.
+- `poom_arduboy_display_with_battery`
+  - Presents a frame with the top-right corner reserved for the overlay, even
+    when animated content crosses it. Off still hides the overlay.
 - `poom_arduboy_display_fullscreen`
   - Presents a frame with the whole display available to the caller.
 - `poom_arduboy_invert`, `poom_arduboy_set_contrast`,
