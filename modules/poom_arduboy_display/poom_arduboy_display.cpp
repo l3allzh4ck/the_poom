@@ -212,7 +212,7 @@ static void flush_changed_page_(int page, const uint8_t *page_data)
     }
 }
 
-enum class BatteryOverlay { AvailableCorner, ReservedCorner, Hidden };
+enum class BatteryOverlay { AvailableCorner, LightHeader, Hidden };
 
 #if CONFIG_IDF_TARGET_ESP32C5
 static const uint8_t *compose_battery_(const uint8_t *page, uint8_t *transmit,
@@ -249,9 +249,11 @@ static const uint8_t *compose_battery_(const uint8_t *page, uint8_t *transmit,
     }
 
     if (page != transmit) memcpy(transmit, page, ARDUBOY_WIDTH);
-    const uint8_t polarity = s_inverted ? 0xFF : 0x00;
+    const bool light_header = overlay == BatteryOverlay::LightHeader;
+    const uint8_t polarity = (s_inverted != light_header) ? 0xFF : 0x00;
     for (size_t x = 0; x < width; ++x) {
-        transmit[start + x] = stamp[x] ^ polarity;
+        const uint8_t glyph = light_header ? static_cast<uint8_t>(stamp[x] << 1) : stamp[x];
+        transmit[start + x] = glyph ^ polarity;
     }
     return transmit;
 }
@@ -330,7 +332,7 @@ void poom_arduboy_display(void)
 
 void poom_arduboy_display_with_battery(void)
 {
-    display_(BatteryOverlay::ReservedCorner);
+    display_(BatteryOverlay::LightHeader);
 }
 
 void poom_arduboy_display_fullscreen(void)
