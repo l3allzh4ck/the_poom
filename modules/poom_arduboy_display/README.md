@@ -49,8 +49,8 @@ From `include/Arduboy2.h` (C API):
     `?` and Icon mode shows a battery with a question mark while telemetry is
     unavailable. Off hides the overlay.
 - `poom_arduboy_display_with_battery`
-  - Blends a dark battery glyph into a reserved 11-pixel light menu header.
-    Draw the header above any animated content before presenting the frame.
+  - Keeps the battery glyph visible in the top-right corner of the carousel.
+    Pass true on screens with a white title bar to blend in a dark glyph.
 - `poom_arduboy_display_fullscreen`
   - Presents a frame with the whole display available to the caller.
 - `poom_arduboy_invert`, `poom_arduboy_set_contrast`,

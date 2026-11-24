@@ -1539,11 +1539,7 @@ static void draw_bottom_pager_main_(uint8_t count, uint8_t current_index)
  */
 static void render_main_(void)
 {
-#if CONFIG_IDF_TARGET_ESP32C5
-    const int16_t top_y = POOM_MENU_HEADER_HEIGHT;
-#else
     const int16_t top_y = 8;
-#endif
     const int16_t bottom_y = 55;
     const int16_t split_x = 63;
 
@@ -1577,11 +1573,9 @@ static void render_main_(void)
                            (int16_t)(bottom_y - top_y - 1),
                            WHITE);
 
-#if !CONFIG_IDF_TARGET_ESP32C5
     poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, top_y, BLACK);
     poom_arduboy_set_cursor(2, 1);
     (void)poom_arduboy_print("<<");
-#endif
 
     poom_arduboy_fill_rect(0, (int16_t)(bottom_y + 1), ARDUBOY_WIDTH,
                            (int16_t)(ARDUBOY_HEIGHT - (bottom_y + 1)), BLACK);
@@ -1591,14 +1585,11 @@ static void render_main_(void)
     (void)poom_arduboy_print("SELECT");
 
     Sprites_drawOverwrite(split_x, icon_y, icon, 0);
-#if CONFIG_IDF_TARGET_ESP32C5
-    draw_header_("<<");
-#endif
 
     poom_arduboy_set_cursor(84, 57);
     (void)poom_arduboy_print("SELECT");
 
-    poom_arduboy_display_with_battery();
+    poom_arduboy_display_with_battery(false);
 }
 
 /**
@@ -1677,7 +1668,7 @@ static void render_submenu_(void)
     }
 
     draw_footer_(s_reordering ? "A SAVE" : "A SEL", s_reordering ? "B CANCEL" : (s_sub_mode < MENU_ORDER_MODES ? "R MOVE" : "B BACK"));
-    poom_arduboy_display_with_battery();
+    poom_arduboy_display_with_battery(true);
 }
 
 /**
@@ -1693,7 +1684,7 @@ static void render_reset_confirmation_(void)
     draw_text_(2, 26, "ORDERS TO DEFAULT?", WHITE, BLACK);
     draw_text_(2, 38, "CANNOT BE UNDONE", WHITE, BLACK);
     draw_footer_("A YES", "B NO");
-    poom_arduboy_display_with_battery();
+    poom_arduboy_display_with_battery(true);
 }
 
 #if CONFIG_IDF_TARGET_ESP32C5
@@ -1705,7 +1696,7 @@ static void render_power_error_(void)
     draw_text_(2, 20, "WAKE PIN ERROR", WHITE, BLACK);
     draw_text_(2, 31, "COULD NOT SLEEP", WHITE, BLACK);
     draw_footer_("", "B BACK");
-    poom_arduboy_display_with_battery();
+    poom_arduboy_display_with_battery(true);
 }
 
 /** Draws the combined deep-sleep settings screen. */
@@ -1741,7 +1732,7 @@ static void render_sleep_time_(void)
     draw_text_(2, 26, "SLEEP NOW", sleep_selected ? BLACK : WHITE,
                sleep_selected ? WHITE : BLACK);
     draw_footer_("A SELECT", "B BACK");
-    poom_arduboy_display_with_battery();
+    poom_arduboy_display_with_battery(true);
 }
 #endif
 
@@ -1758,7 +1749,7 @@ static void render_reorder_picker_(void)
         draw_text_(2, y, categories[i], selected ? BLACK : WHITE, selected ? WHITE : BLACK);
     }
     draw_footer_("A SEL", "B BACK");
-    poom_arduboy_display_with_battery();
+    poom_arduboy_display_with_battery(true);
 }
 
 static void enter_submenu_(void)
@@ -2102,7 +2093,7 @@ static void render_battery_display_(void)
     }
     draw_text_(2, 47, "BATTERY UNAVAILABLE", WHITE, BLACK);
     draw_footer_(s_battery_display_save_error ? "SAVE FAILED" : "A SAVE", "B BACK");
-    poom_arduboy_display_with_battery();
+    poom_arduboy_display_with_battery(true);
 }
 #endif
 

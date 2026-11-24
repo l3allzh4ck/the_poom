@@ -212,7 +212,7 @@ static void flush_changed_page_(int page, const uint8_t *page_data)
     }
 }
 
-enum class BatteryOverlay { AvailableCorner, LightHeader, Hidden };
+enum class BatteryOverlay { AvailableCorner, ReservedCorner, LightHeader, Hidden };
 
 #if CONFIG_IDF_TARGET_ESP32C5
 static const uint8_t *compose_battery_(const uint8_t *page, uint8_t *transmit,
@@ -330,9 +330,9 @@ void poom_arduboy_display(void)
     display_(BatteryOverlay::AvailableCorner);
 }
 
-void poom_arduboy_display_with_battery(void)
+void poom_arduboy_display_with_battery(bool light_header)
 {
-    display_(BatteryOverlay::LightHeader);
+    display_(light_header ? BatteryOverlay::LightHeader : BatteryOverlay::ReservedCorner);
 }
 
 void poom_arduboy_display_fullscreen(void)

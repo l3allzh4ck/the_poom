@@ -42,8 +42,8 @@ typedef enum {
 
 // Lower-level C API (usable from C and C++).
 void poom_arduboy_set_battery_display(poom_battery_display_mode_t mode);
-/* Present a frame with an 11-pixel light header reserved for the battery overlay. */
-void poom_arduboy_display_with_battery(void);
+/* Reserve the top-right corner. Set light_header for a white title bar. */
+void poom_arduboy_display_with_battery(bool light_header);
 /* Present a fullscreen frame without the battery overlay. */
 void poom_arduboy_display_fullscreen(void);
 void poom_arduboy_begin(void);
