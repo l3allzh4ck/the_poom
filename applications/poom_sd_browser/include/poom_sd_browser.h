@@ -42,6 +42,23 @@ typedef void (*poom_sd_browser_file_selected_cb_t)(const char* abs_path, void* u
  */
 typedef bool (*poom_sd_browser_filter_cb_t)(const char* name, bool is_directory, void* user_ctx);
 
+/**
+ * @brief Optional action run when the user presses RIGHT on a file in the list.
+ *
+ * @param[in] abs_path Absolute file path (under `/sdcard`).
+ * @param[in] user_ctx User context pointer passed during registration.
+ */
+typedef void (*poom_sd_browser_file_action_cb_t)(const char* abs_path, void* user_ctx);
+
+/**
+ * @brief Optional predicate that marks files in the list with a `*` prefix.
+ *
+ * @param[in] abs_path Absolute file path (under `/sdcard`).
+ * @param[in] user_ctx User context pointer passed during registration.
+ * @return true to draw the marker.
+ */
+typedef bool (*poom_sd_browser_file_marked_cb_t)(const char* abs_path, void* user_ctx);
+
 typedef struct
 {
     /** Optional start directory (absolute under `/sdcard`). Defaults to `/sdcard`. */
@@ -54,6 +71,14 @@ typedef struct
     /** Optional file-selected callback. When set, file details shows `A:Select`. */
     poom_sd_browser_file_selected_cb_t on_file_selected;
     void* on_file_selected_ctx;
+    /** Optional RIGHT action on a file in the list. When unset, RIGHT opens the file like A. */
+    poom_sd_browser_file_action_cb_t on_file_action;
+    void* on_file_action_ctx;
+    /** Optional short footer hint for the RIGHT action, for example "R:Fav". */
+    const char* file_action_label;
+    /** Optional predicate used to draw a `*` marker before file names. */
+    poom_sd_browser_file_marked_cb_t is_file_marked;
+    void* is_file_marked_ctx;
 } poom_sd_browser_config_t;
 
 /**

@@ -64,7 +64,7 @@ The following tables follow the `s_apps_*` list order in
 
 | Menu option | Function | Screen |
 | --- | --- | --- |
-| `GAME SLOT` | Offers `PLAY CURRENT GAME` to boot the installed game and `LOAD NEW BIN` to install a compatible SD `.bin` file. Starting a game restarts the device. | [menu_poom_boot_policy.c](src/menu_poom_boot_policy.c) |
+| `GAME SLOT` | Offers `PLAY CURRENT GAME` to boot the installed game, `LOAD NEW BIN` to install a compatible SD `.bin` file, and `FAVOURITES` to launch starred games. In `LOAD NEW BIN`, **RIGHT** stars or unstars a game (`*`). `MANAGE FAVOURITES` reorders with **RIGHT** and removes with **A**. Starting a game restarts the device. | [menu_poom_boot_policy.c](src/menu_poom_boot_policy.c) |
 | `GAME STORE` | Browses game categories and a catalogue, downloads games to SD, then installs or runs the installed game. Includes full-catalogue download and offline access to saved content. | [menu_poom_game_store.c](src/menu_poom_game_store.c) |
 | `TINY CONTROL` | Sends POOM buttons as BLE HID controller keys for games. Shows connection state; **LEFT+RIGHT** exits. | [menu_ble_control.c](src/menu_ble_control.c) |
 | `WII` | Enables the POOM WII controller through `poom_wii` and sends button presses to the connected device. | [menu_air_ble.c](src/menu_air_ble.c) |
@@ -483,7 +483,7 @@ This section expands each app with:
 #### GAME SLOT (`menu_poom_boot_policy.c`, `menu_poom_boot_policy_show()`)
 - What it is: launcher for a game image installed in the secondary application slot.
 - Subsystems: `poom_boot_policy`, OTA partitions, `poom_sd_browser`, and `sd_card`.
-- Storage: can select and install a compatible `.bin` game image from SD.
+- Storage: can select and install a compatible `.bin` game image from SD. Favourites are kept in `/sdcard/poom/favourites.txt`, one game path per line in menu order, so they survive firmware flashes and NVS erases.
 - Exit/return: either returns to the launcher or reboots into the selected game image.
 
 #### GAME STORE (`menu_poom_game_store.c`, `menu_poom_game_store_show()`)
