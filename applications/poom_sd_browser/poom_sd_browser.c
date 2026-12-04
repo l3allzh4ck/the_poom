@@ -99,6 +99,25 @@ static poom_sd_browser_filter_cb_t s_filter_cb = NULL;
 static void* s_filter_ctx = NULL;
 static poom_sd_browser_file_selected_cb_t s_file_selected_cb = NULL;
 static void* s_file_selected_ctx = NULL;
+static poom_sd_browser_file_action_cb_t s_file_action_cb = NULL;
+static void* s_file_action_ctx = NULL;
+static const char* s_file_action_label = NULL;
+static poom_sd_browser_file_marked_cb_t s_file_marked_cb = NULL;
+static void* s_file_marked_ctx = NULL;
+
+/**
+ * @brief Builds the absolute path of a list entry in the current directory.
+ *
+ * @param[in] name Entry name.
+ * @param[out] out Output buffer.
+ * @param[in] out_len Output buffer size.
+ * @return `true` if the full path fits in `out`.
+ */
+static bool poom_sd_browser_entry_path_(const char* name, char* out, size_t out_len)
+{
+    const int written = snprintf(out, out_len, "%s/%s", s_storage.current_path, name);
+    return (written > 0) && ((size_t)written < out_len);
+}
 
 /**
  * @brief Internal helper for `poom_sd_browser_filter_bridge`.
@@ -422,12 +441,26 @@ static esp_err_t poom_sd_browser_draw_list_(const poom_sd_browser_storage_t* sto
             char item_line[POOM_SD_BROWSER_ITEM_LINE_MAX_LEN + 1U];
             const poom_sd_browser_storage_item_t* item = &storage->items[index];
             const int16_t y = (int16_t)(POOM_SD_BROWSER_LIST_Y0 + row * POOM_SD_BROWSER_ROW_STEP);
-            const int visible_chars = item->is_directory ? (int)(POOM_SD_BROWSER_ITEM_NAME_VISIBLE_CHARS - 1U)
-                                                         : (int)POOM_SD_BROWSER_ITEM_NAME_VISIBLE_CHARS;
+            bool marked = false;
+            int visible_chars = item->is_directory ? (int)(POOM_SD_BROWSER_ITEM_NAME_VISIBLE_CHARS - 1U)
+                                                   : (int)POOM_SD_BROWSER_ITEM_NAME_VISIBLE_CHARS;
+
+            if(!item->is_directory && (s_file_marked_cb != NULL))
+            {
+                char abs_path[POOM_SD_BROWSER_STORAGE_MAX_PATH_LEN];
+
+                marked = poom_sd_browser_entry_path_(item->name, abs_path, sizeof(abs_path)) &&
+                         s_file_marked_cb(abs_path, s_file_marked_ctx);
+                if(marked)
+                {
+                    visible_chars--;
+                }
+            }
 
             (void)snprintf(item_line,
                            sizeof(item_line),
-                           "%.*s%s",
+                           "%s%.*s%s",
+                           marked ? "*" : "",
                            visible_chars,
                            item->name,
                            item->is_directory ? "/" : "");
@@ -442,6 +475,10 @@ static esp_err_t poom_sd_browser_draw_list_(const poom_sd_browser_storage_t* sto
     }
 
     poom_sd_browser_draw_text_row_("A:Open", 0, 7);
+    if((s_file_action_cb != NULL) && (s_file_action_label != NULL))
+    {
+        poom_sd_browser_draw_text_row_(s_file_action_label, 40, 7);
+    }
     poom_sd_browser_draw_text_row_("B:Back", 76, 7);
 
     poom_arduboy_display();
@@ -613,6 +650,7 @@ static esp_err_t poom_sd_browser_go_back_(void)
 static esp_err_t poom_sd_browser_handle_button_event_(const poom_sd_browser_button_event_t* event)
 {
     esp_err_t err = ESP_OK;
+    const poom_sd_browser_storage_item_t* selected;
 
     if(event == NULL)
     {
@@ -639,6 +677,8 @@ static esp_err_t poom_sd_browser_handle_button_event_(const poom_sd_browser_butt
         return ESP_OK;
     }
 
+    selected = poom_sd_browser_storage_get_selected(&s_storage);
+
     if(event->button == BTN_UP)
     {
         if(!s_file_details_mode)
@@ -654,6 +694,17 @@ static esp_err_t poom_sd_browser_handle_button_event_(const poom_sd_browser_butt
             (void)poom_sd_browser_storage_select_next(&s_storage);
             err = poom_sd_browser_draw_list_(&s_storage);
         }
+    }
+    else if((event->button == BTN_RIGHT) && !s_file_details_mode && (s_file_action_cb != NULL) &&
+            (selected != NULL) && !selected->is_directory)
+    {
+        char abs_path[POOM_SD_BROWSER_STORAGE_MAX_PATH_LEN];
+
+        if(poom_sd_browser_entry_path_(selected->name, abs_path, sizeof(abs_path)))
+        {
+            s_file_action_cb(abs_path, s_file_action_ctx);
+        }
+        err = poom_sd_browser_draw_list_(&s_storage);
     }
     else if((event->button == BTN_A) || (event->button == BTN_RIGHT))
     {
@@ -767,6 +818,11 @@ esp_err_t poom_sd_browser_start_ex(const poom_sd_browser_config_t* config)
         s_filter_ctx = config->filter_ctx;
         s_file_selected_cb = config->on_file_selected;
         s_file_selected_ctx = config->on_file_selected_ctx;
+        s_file_action_cb = config->on_file_action;
+        s_file_action_ctx = config->on_file_action_ctx;
+        s_file_action_label = config->file_action_label;
+        s_file_marked_cb = config->is_file_marked;
+        s_file_marked_ctx = config->is_file_marked_ctx;
     }
     else
     {
@@ -775,6 +831,11 @@ esp_err_t poom_sd_browser_start_ex(const poom_sd_browser_config_t* config)
         s_filter_ctx = NULL;
         s_file_selected_cb = NULL;
         s_file_selected_ctx = NULL;
+        s_file_action_cb = NULL;
+        s_file_action_ctx = NULL;
+        s_file_action_label = NULL;
+        s_file_marked_cb = NULL;
+        s_file_marked_ctx = NULL;
     }
 
     err = poom_sd_browser_storage_init_at(&s_storage, s_start_dir);
