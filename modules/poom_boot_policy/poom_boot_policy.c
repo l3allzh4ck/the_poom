@@ -26,6 +26,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "nvs_flash.h"
 #include "poom_lp_exit_watcher.h"
 #include "poom_secrets_store.h"
 #include "sd_card.h"
@@ -37,6 +38,10 @@
 #define POOM_BOOT_POLICY_KEY_GAME_VER "game_ver"
 #define POOM_BOOT_POLICY_APPS_DIR    "/sdcard/apps"
 #define POOM_BOOT_POLICY_BUFFER_SIZE (4096U)
+/** @brief Default-NVS namespace used by store games for Arduino-style EEPROM saves. */
+#define POOM_BOOT_POLICY_GAME_SAVE_NS "eeprom"
+/** @brief Game saves are cleared when less than this share of NVS entries is available. */
+#define POOM_BOOT_POLICY_NVS_MIN_AVAILABLE_PCT (25U)
 
 #define POOM_BOOT_POLICY_PRINTF_W(fmt, ...) \
     printf("[W] [%s] %s:%d: " fmt "\n", POOM_BOOT_POLICY_TAG, __func__, __LINE__, ##__VA_ARGS__)
@@ -59,6 +64,7 @@ static esp_err_t poom_boot_policy_apply_effective_boot_(void);
 static esp_err_t poom_boot_policy_refresh_game_present_(void);
 static bool poom_boot_policy_rescue_button_pressed_(void);
 static bool poom_boot_policy_path_has_bin_ext_(const char* path);
+static void poom_boot_policy_trim_game_saves_(void);
 
 /**
  * @brief Finds an application partition by OTA subtype.
@@ -231,6 +237,75 @@ esp_err_t poom_boot_policy_init(void)
 }
 
 /**
+ * @brief Clears store-game saves from the default NVS partition when it is nearly full.
+ *
+ * @details Games installed in `ota_1` keep their saves in the `eeprom` namespace of the
+ *          default NVS partition, which the base app shares with Wi-Fi and BLE calibration
+ *          data and the menu settings. Once that partition is full it stays full, because
+ *          `nvs_flash_init()` only erases it on `ESP_ERR_NVS_NO_FREE_PAGES` or
+ *          `ESP_ERR_NVS_NEW_VERSION_FOUND`, and Wi-Fi apps then fail with
+ *          `ESP_ERR_NVS_NOT_ENOUGH_SPACE`. When free space runs low, only the game-save
+ *          namespace is cleared; every other namespace is left untouched.
+ */
+static void poom_boot_policy_trim_game_saves_(void)
+{
+    nvs_stats_t stats;
+    nvs_handle_t handle;
+    size_t game_entries = 0U;
+    esp_err_t err = nvs_flash_init();
+
+    if(err != ESP_OK)
+    {
+        POOM_BOOT_POLICY_PRINTF_W("nvs init failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    if((nvs_get_stats(NULL, &stats) != ESP_OK) || (stats.total_entries == 0U))
+    {
+        return;
+    }
+
+    if((stats.available_entries * 100U) >= (stats.total_entries * POOM_BOOT_POLICY_NVS_MIN_AVAILABLE_PCT))
+    {
+        return;
+    }
+
+    if(nvs_open(POOM_BOOT_POLICY_GAME_SAVE_NS, NVS_READONLY, &handle) != ESP_OK)
+    {
+        return;
+    }
+    (void)nvs_get_used_entry_count(handle, &game_entries);
+    nvs_close(handle);
+
+    if(game_entries == 0U)
+    {
+        return;
+    }
+
+    err = nvs_open(POOM_BOOT_POLICY_GAME_SAVE_NS, NVS_READWRITE, &handle);
+    if(err == ESP_OK)
+    {
+        err = nvs_erase_all(handle);
+        if(err == ESP_OK)
+        {
+            err = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+
+    if(err != ESP_OK)
+    {
+        POOM_BOOT_POLICY_PRINTF_W("clearing game saves failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    POOM_BOOT_POLICY_PRINTF_I("NVS low (%u of %u entries available): cleared %u game save entries",
+                              (unsigned)stats.available_entries,
+                              (unsigned)stats.total_entries,
+                              (unsigned)game_entries);
+}
+
+/**
  * @copydoc poom_boot_policy_apply_startup_policy
  */
 esp_err_t poom_boot_policy_apply_startup_policy(void)
@@ -247,6 +322,8 @@ esp_err_t poom_boot_policy_apply_startup_policy(void)
     {
         return err;
     }
+
+    poom_boot_policy_trim_game_saves_();
 
     if(poom_boot_policy_rescue_button_pressed_())
     {

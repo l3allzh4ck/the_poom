@@ -11,6 +11,9 @@ It keeps the base project in `ota_0`, installs external game binaries into `ota_
 - Stream a `.bin` file from the SD card into `ota_1`.
 - Mark the next boot target as either the base app or the installed game.
 - Prepare `/sdcard/apps` for the game browser flow.
+- Keep store-game saves from filling the default NVS partition: at startup, if fewer than
+  25% of NVS entries are available, the `eeprom` namespace used by games is cleared so
+  Wi-Fi, BLE and menu settings can still be written. Other namespaces are not touched.
 
 ## Structure
 
