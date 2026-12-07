@@ -30,6 +30,9 @@ The module is split into two C files:
 - `A` or `RIGHT`: open selected item.
 - `B` or `LEFT`: back.
 
+When the caller sets `on_file_action`, `RIGHT` on a file in the list runs that action
+instead of opening the file (`A` still opens it, and `RIGHT` still opens folders).
+
 Behavior:
 
 - If selected item is a folder, browser enters that folder.
@@ -50,6 +53,8 @@ esp_err_t poom_sd_browser_set_exit_callback(poom_sd_browser_exit_cb_t callback, 
 - Custom start directory (absolute under `/sdcard`)
 - Optional entry filter (e.g. show only `*.lua`)
 - Optional file-selected callback (file details shows `A:Select`)
+- Optional `RIGHT` file action with a footer hint (`on_file_action`, `file_action_label`)
+- Optional marker predicate that prefixes matching files with `*` (`is_file_marked`)
 
 ## Integration
 
