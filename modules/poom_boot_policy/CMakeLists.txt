@@ -12,7 +12,6 @@ idf_component_register(
         esp_app_format
         esp_driver_gpio
         nvs_flash
-        poom_lp_exit_watcher
         poom_secrets_store
         sd_card
 )

@@ -27,7 +27,6 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
-#include "poom_lp_exit_watcher.h"
 #include "poom_secrets_store.h"
 #include "sd_card.h"
 
@@ -313,8 +312,7 @@ esp_err_t poom_boot_policy_apply_startup_policy(void)
     esp_err_t err;
 
     /* A game may have restarted into the base app with the exit watcher still running. */
-    s_returned_from_game = poom_lp_exit_watcher_fired();
-    poom_lp_exit_watcher_stop();
+    s_returned_from_game = false; /* Test build: LP-core exit watcher removed. */
 
     err = poom_boot_policy_init();
 
@@ -746,11 +744,7 @@ esp_err_t poom_boot_policy_boot_game(void)
     }
 
     /* Holding the exit combo in the game returns to POOM; the game still starts if this fails. */
-    err = poom_lp_exit_watcher_start();
-    if(err != ESP_OK)
-    {
-        POOM_BOOT_POLICY_PRINTF_W("exit watcher not started: %s", esp_err_to_name(err));
-    }
+    /* Test build: LP-core exit watcher removed. */
 
     return ESP_OK;
 }
