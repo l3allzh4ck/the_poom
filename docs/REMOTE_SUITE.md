@@ -25,7 +25,7 @@ The organisation is display only. It is kept in `/ir/suite/order.txt`; the remot
 
 ## Aircon remotes
 
-Aircon remotes saved by [IR DISCOVERY](IR_DISCOVERY.md#find-an-aircon) appear with the other remotes and open their own screen: **Left/Right** picks mode, temperature or fan, **Up/Down** changes it, **A** sends, a tap of **B** turns the aircon off, and holding **B** exits. They have no slots, so **EDIT REMOTE** does not apply to them.
+Aircon remotes saved by [IR DISCOVERY](IR_DISCOVERY.md#find-an-aircon) appear with the other remotes and open their own screen: **Left/Right** picks mode, temperature, fan or airflow, **Up/Down** changes it, **A** sends, a tap of **B** turns the aircon off, and holding **B** exits. They have no slots, so **EDIT REMOTE** does not apply to them.
 
 ## Edit or delete a layout
 
@@ -38,5 +38,5 @@ Aircon remotes saved by [IR DISCOVERY](IR_DISCOVERY.md#find-an-aircon) appear wi
 - Assign commands to a plain direction and the same direction with the A modifier. Save the layout, reboot and verify both commands on the TV.
 - Check that standalone A and B send their assignments, releasing A after a shortcut sends no extra command, A + B sends only its own assignment, and holding B on its own returns to Remote Suite without sending its assignment.
 - Create two folders, move a remote into one and back to the top level, reorder entries in each view, add and remove favourites, reboot and check that the order is kept. Delete `/ir/suite/order.txt` and check that every remote is still listed alphabetically.
-- Open a saved aircon remote, change each setting, send with A, turn off with a tap of B and exit with a hold of B.
+- Open a saved aircon remote, change each setting including every fan speed and airflow option, send with A, turn off with a tap of B and exit with a hold of B.
 - Exit Remote Suite with B and verify that POOM returns to **THE ZEN**. Open the original profile through **IR UNIV → FLIPPER FILE** and verify its commands.
