@@ -6,6 +6,43 @@ The build recipe targets the POOM ESP32-C5 revision 1.0 with 8 MB flash and
 build `esp-15.2.0_20251204`. The script rejects a different SDK commit or
 compiler build.
 
+## BLE needs the release's ESP-IDF snapshot (this build branch)
+
+On this build branch, build with ESP-IDF commit
+`95b6f32350e1118181d1a1c375972cbcd85a6540` (`v6.1-dev-1391-g95b6f32350e`),
+the same snapshot the official 1.0.19 release was built with. Built with the
+v6.1 release (`fff9895c`), BLE scanning finds nothing on the POOM: Device
+Inspector lists no BLE devices and Fox Hunt > BLE Beacon stays on scanning.
+This happens with plain stock 1.0.19 too, so it is not caused by the code on
+this branch. The two SDKs ship different ESP32-C5 Bluetooth controller, PHY,
+Wi-Fi and coexistence libraries; the GCC build is the same.
+
+Keep that snapshot in its own folder with its own tools directory, so a v6.1
+install stays untouched:
+
+```powershell
+git clone --filter=blob:none https://github.com/espressif/esp-idf.git esp-idf-95b6f32
+Set-Location esp-idf-95b6f32
+git checkout 95b6f32350e1118181d1a1c375972cbcd85a6540
+git submodule update --init --recursive --depth 1
+$env:IDF_TOOLS_PATH = "$HOME\.espressif-95b6f32"
+.\install.ps1 esp32c5
+```
+
+Then build from a fresh PowerShell window (not one with another ESP-IDF or
+Python environment active):
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+$env:IDF_TOOLS_PATH = "$HOME\.espressif-95b6f32"
+& "$HOME\esp-idf-95b6f32\export.ps1"
+idf.py -B build-aircon-idfdev -D IDF_TARGET=esp32c5 -D SDKCONFIG=build-aircon-idfdev\sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.esp32c5.ram_optimization" build
+idf.py -B build-aircon-idfdev -p COM5 flash
+```
+
+`tools\build_c5.ps1` checks for the v6.1 commit, so use the `idf.py` lines
+above instead of the script on this branch.
+
 ## Install the SDK
 
 Follow Espressif's [Windows setup instructions](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32c5/get-started/windows-setup.html)
