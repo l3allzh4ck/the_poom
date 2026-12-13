@@ -292,7 +292,6 @@ static FILE* pick_file(const char* directory, const char* title, char* filename)
 
 /* ---- saved remote browser: folders, favourites and display order ------ */
 
-#define PICKUP_HOLD_MS 1000U
 #define BROWSE_LABEL_SIZE 40U
 
 typedef enum
@@ -445,8 +444,8 @@ static void move_remote(remote_order_t* order, unsigned remote)
     save_order(order);
 }
 
-/** Organise options for the selected entry. @return true to start moving it. */
-static bool organise_options(browser_t* browser, unsigned selected)
+/** Options for the selected entry: favourites, Move to, and folder actions. */
+static void organise_options(browser_t* browser, unsigned selected)
 {
     remote_order_t* order = &browser->order;
     const browse_entry_t entry = browser->entries[selected];
@@ -456,19 +455,16 @@ static bool organise_options(browser_t* browser, unsigned selected)
     {
         labels[count++] = order->remotes[entry.index].favourite ? "Remove favourite" : "Add to favourites";
         labels[count++] = "Move to...";
-        labels[count++] = "Reorder";
     }
     else if(entry.kind == ENTRY_FOLDER)
     {
-        labels[count++] = "Reorder";
         labels[count++] = "Rename folder";
         labels[count++] = "Delete folder";
     }
     labels[count++] = "New folder";
     const int choice = pick("OPTIONS", count, 0, array_label, labels);
-    if(choice < 0) return false;
+    if(choice < 0) return;
     const char* action = labels[choice];
-    if(strcmp(action, "Reorder") == 0) return true;
     if(strcmp(action, "New folder") == 0) (void)new_folder(order);
     else if(strcmp(action, "Move to...") == 0) move_remote(order, entry.index);
     else if(entry.kind == ENTRY_REMOTE)
@@ -480,7 +476,7 @@ static bool organise_options(browser_t* browser, unsigned selected)
     {
         char name[REMOTE_ORDER_NAME_SIZE];
         snprintf(name, sizeof(name), "%s", order->folders[entry.index]);
-        if(!folder_name_entry(name, "FOLDER NAME")) return false;
+        if(!folder_name_entry(name, "FOLDER NAME")) return;
         if(remote_order_rename_folder(order, entry.index, name)) save_order(order);
         else notice("NAME IN USE", name);
     }
@@ -493,7 +489,6 @@ static bool organise_options(browser_t* browser, unsigned selected)
             save_order(order);
         }
     }
-    return false;
 }
 
 /** Move the selected entry one place up or down within the current view. */
@@ -514,8 +509,11 @@ static unsigned shift_entry(browser_t* browser, unsigned selected, bool up)
 
 /**
  * Browse saved remotes by folder and return the chosen file name.
- * With @p organise, LEFT opens the options and holding A picks an entry up
- * to move it; the order file is saved after every change.
+ * A opens a remote or folder and B goes back. With @p organise, RIGHT picks
+ * the selected entry up to move it, the same way as the main menu: Up/Down
+ * move it, A saves, B cancels, and RIGHT on a picked-up remote puts it in a
+ * folder. LEFT opens the options. The order file is saved after every change.
+ * Without @p organise, RIGHT opens like A and LEFT goes back like B.
  */
 static bool browse_remotes(const char* title, bool organise, char* filename)
 {
@@ -543,12 +541,8 @@ static bool browse_remotes(const char* title, bool organise, char* filename)
         unsigned root_selected = 0;
         unsigned first = 0;
         bool moving = false;
-        bool a_down = false;
-        bool a_held = false;
-        TickType_t a_started = 0;
         uint32_t armed = 0U;
         TickType_t selection_tick = xTaskGetTickCount();
-        const TickType_t hold = pdMS_TO_TICKS(PICKUP_HOLD_MS);
         bool finished = false;
         atomic_store(&s_list_controls, true);
         xQueueReset(s_keys);
@@ -557,57 +551,19 @@ static bool browse_remotes(const char* title, bool organise, char* filename)
             if(selected >= browser->count) selected = browser->count - 1U;
             if(selected < first) first = selected;
             else if(selected - first >= SUITE_VISIBLE_LIST_ROWS) first = selected - SUITE_VISIBLE_LIST_ROWS + 1U;
-            const char* heading = moving ? "A:DROP  B:CANCEL" :
+            const bool moving_remote = moving && browser->entries[selected].kind == ENTRY_REMOTE;
+            const char* heading = moving_remote ? "R:PUT IN FOLDER" :
                                   browser->view == VIEW_FOLDER ? browser->order.folders[browser->folder] :
                                   browser->view == VIEW_FAVOURITES ? "FAVOURITES" : title;
+            const char* footer_left = moving ? "A:SAVE" : organise ? "A:OPEN L:MORE" : "A:SELECT";
+            const char* footer_right = moving ? "B:CANCEL" : organise ? "R:MOVE" : "B:BACK";
             const uint32_t elapsed = (uint32_t)(xTaskGetTickCount() - selection_tick) * portTICK_PERIOD_MS;
-            menu_ir_list_draw(heading, browser->count, selected, first, SUITE_VISIBLE_LIST_ROWS,
-                              elapsed, browse_label, browser);
+            menu_ir_list_draw_ex(heading, browser->count, selected, first, SUITE_VISIBLE_LIST_ROWS,
+                                 elapsed, browse_label, browser, footer_left, footer_right, moving);
 
-            TickType_t wait = pdMS_TO_TICKS(MENU_IR_LIST_SCROLL_STEP_MS);
-            if(a_down && !a_held && organise && !moving)
-            {
-                const TickType_t held_for = xTaskGetTickCount() - a_started;
-                wait = held_for >= hold ? 0 : (hold - held_for < wait ? hold - held_for : wait);
-            }
             suite_key_t key;
-            const bool received = xQueueReceive(s_keys, &key, wait) == pdPASS;
-            if(a_down && !a_held && organise && !moving && xTaskGetTickCount() - a_started >= hold &&
-               movable(&browser->entries[selected]))
-            {
-                /* Hold A: pick the entry up. */
-                a_held = true;
-                moving = true;
-                memcpy(saved_items, browser->order.items, browser->order.item_count * sizeof(*saved_items));
-                memcpy(saved_favourites, browser->order.favourites,
-                       browser->order.favourite_count * sizeof(*saved_favourites));
-            }
-            if(!received || key.button > BUTTON_DOWN) continue;
-
-            if(key.button == BUTTON_A)
-            {
-                if(key.event == PRESS_DOWN)
-                {
-                    a_down = true;
-                    a_held = false;
-                    a_started = xTaskGetTickCount();
-                    continue;
-                }
-                if(key.event != PRESS_UP || !a_down) continue;
-                a_down = false;
-                if(a_held) continue;
-                if(moving)
-                {
-                    moving = false;
-                    save_order(&browser->order);
-                    atomic_store(&s_list_controls, true);
-                    xQueueReset(s_keys);
-                    continue;
-                }
-                key.event = BUTTON_SINGLE_CLICK;
-                key.button = BUTTON_RIGHT;  /* A short press opens, like RIGHT. */
-                armed |= 1U << BUTTON_RIGHT;
-            }
+            if(xQueueReceive(s_keys, &key, pdMS_TO_TICKS(MENU_IR_LIST_SCROLL_STEP_MS)) != pdPASS) continue;
+            if(key.button > BUTTON_DOWN) continue;
             if(key.event == PRESS_DOWN)
             {
                 armed |= 1U << key.button;
@@ -618,20 +574,66 @@ static bool browse_remotes(const char* title, bool organise, char* filename)
 
             if(moving)
             {
-                if(key.button == BUTTON_UP || key.button == BUTTON_DOWN)
-                    selected = shift_entry(browser, selected, key.button == BUTTON_UP);
-                else if(key.button == BUTTON_B)
+                switch(key.button)
                 {
-                    memcpy(browser->order.items, saved_items, browser->order.item_count * sizeof(*saved_items));
-                    memcpy(browser->order.favourites, saved_favourites,
-                           browser->order.favourite_count * sizeof(*saved_favourites));
-                    moving = false;
-                    build_view(browser);
+                    case BUTTON_UP:
+                    case BUTTON_DOWN:
+                        selected = shift_entry(browser, selected, key.button == BUTTON_UP);
+                        break;
+                    case BUTTON_A:
+                        moving = false;
+                        save_order(&browser->order);
+                        break;
+                    case BUTTON_B:
+                        memcpy(browser->order.items, saved_items, browser->order.item_count * sizeof(*saved_items));
+                        memcpy(browser->order.favourites, saved_favourites,
+                               browser->order.favourite_count * sizeof(*saved_favourites));
+                        moving = false;
+                        build_view(browser);
+                        break;
+                    case BUTTON_RIGHT:
+                        if(moving_remote)
+                        {
+                            /* Keep the new place, then offer the folders. */
+                            const unsigned remote = browser->entries[selected].index;
+                            moving = false;
+                            save_order(&browser->order);
+                            move_remote(&browser->order, remote);
+                            build_view(browser);
+                            atomic_store(&s_list_controls, true);
+                            xQueueReset(s_keys);
+                            armed = 0U;
+                        }
+                        break;
+                    default: break;
                 }
                 continue;
             }
 
             const browse_entry_t entry = browser->entries[selected];
+            if(organise && key.button == BUTTON_RIGHT)
+            {
+                if(movable(&entry))
+                {
+                    moving = true;
+                    memcpy(saved_items, browser->order.items, browser->order.item_count * sizeof(*saved_items));
+                    memcpy(saved_favourites, browser->order.favourites,
+                           browser->order.favourite_count * sizeof(*saved_favourites));
+                }
+                continue;
+            }
+            if(organise && key.button == BUTTON_LEFT)
+            {
+                if(entry.kind != ENTRY_EMPTY && entry.kind != ENTRY_FAVOURITES)
+                {
+                    organise_options(browser, selected);
+                    build_view(browser);
+                    atomic_store(&s_list_controls, true);
+                    xQueueReset(s_keys);
+                    armed = 0U;
+                }
+                continue;
+            }
             switch(key.button)
             {
                 case BUTTON_UP:
@@ -641,26 +643,6 @@ static bool browse_remotes(const char* title, bool organise, char* filename)
                     if(selected + 1U < browser->count) { ++selected; selection_tick = xTaskGetTickCount(); }
                     break;
                 case BUTTON_LEFT:
-                    if(organise)
-                    {
-                        const bool start_moving = organise_options(browser, selected);
-                        build_view(browser);
-                        atomic_store(&s_list_controls, true);
-                        xQueueReset(s_keys);
-                        armed = 0U;
-                        a_down = false;
-                        if(start_moving && movable(&browser->entries[selected]))
-                        {
-                            moving = true;
-                            memcpy(saved_items, browser->order.items,
-                                   browser->order.item_count * sizeof(*saved_items));
-                            memcpy(saved_favourites, browser->order.favourites,
-                                   browser->order.favourite_count * sizeof(*saved_favourites));
-                        }
-                        break;
-                    }
-                    /* Without organising, LEFT goes back like B. */
-                    /* fall through */
                 case BUTTON_B:
                     if(browser->view == VIEW_ROOT)
                     {
@@ -672,6 +654,7 @@ static bool browse_remotes(const char* title, bool organise, char* filename)
                     selected = root_selected;
                     selection_tick = xTaskGetTickCount();
                     break;
+                case BUTTON_A:
                 case BUTTON_RIGHT:
                     if(entry.kind == ENTRY_REMOTE)
                     {
