@@ -58,7 +58,11 @@ Aircon remotes send the whole state (power, mode, temperature and fan) in every 
 
 The aircon remote shows the mode icon, the temperature in large digits and the fan level on one screen, with the remote's name in the title bar. **Left/Right** picks mode, temperature or fan; **Up/Down** changes it. Changes are only sent when you press **A**. Tap **B** to turn the aircon off. Hold **B** for one second to exit. Every opening starts at Cool, 24 °C, fan 1.
 
-Supported protocols: Daikin, Mitsubishi Electric, Fujitsu, Panasonic, LG, Toshiba, Midea/Coolix (also used by many rebadged units) and Gree. Fan speeds map to the brand's low, medium and high steps, plus **AUTO**. A saved aircon remote stores only the protocol name, never IR timings.
+Supported protocols: Daikin, Mitsubishi Electric, Mitsubishi Heavy Industries (**Mitsu Heavy** for 152-bit SRK…ZS-style remotes, **Mitsu Heavy 2** for 88-bit SRK…ZJ-style remotes), Fujitsu, Panasonic, LG, Toshiba, Midea/Coolix (also used by many rebadged units), Gree, Samsung and Haier (YR-W02-style remotes).
+
+The Mitsubishi Heavy, Samsung and Haier encoders have not yet been tried on a unit. Their frames were checked byte for byte against public CC0 remote captures in [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB). Hisense, Kelon, Hitachi, TCL, Carrier and Kelvinator are not included: the public captures found either use a power button that toggles (which a safe sweep cannot use), are single-button codes rather than full state, or could not be decoded with confidence.
+
+Fan speeds map to the brand's low, medium and high steps, plus **AUTO**. A saved aircon remote stores only the protocol name, never IR timings.
 
 ## Find a better profile on the POOM
 
