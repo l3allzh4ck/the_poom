@@ -15,11 +15,11 @@ Choose **OPEN REMOTE** and select a saved layout. Press a direction to send its 
 
 ## Organise saved remotes
 
-**OPEN REMOTE** lists saved remotes in your own order, with folders and favourites. Folders show as `[Name]` and favourites are marked with `*`; **\* Favourites** at the top lists them together. **A** or **Right** opens a remote or folder and **B** goes back.
+**OPEN REMOTE** lists saved remotes in your own order, with folders and favourites. Folders show as `[Name]` and favourites are marked with `*`; **\* Favourites** at the top lists them together. **A** opens a remote or folder and **B** goes back.
 
-- Press **Left** on an entry for its options: **Add to favourites** or **Remove favourite**, **Move to...**, **Reorder** and **New folder**. A folder offers **Reorder**, **Rename folder**, **Delete folder** and **New folder**.
-- Hold **A** for one second, or choose **Reorder**, to pick an entry up. Move it with **Up/Down**, press **A** to drop it, or **B** to put it back.
-- **Move to...** lists **Top level**, every folder and **New folder**, so a remote can move into or back out of any folder. Deleting a folder moves its remotes to the top level.
+- Press **Right** to move the selected remote or folder, the same way as reordering the main menu: a `>` marks it, **Up/Down** moves it, **A** saves the new order and **B** cancels.
+- While a remote is picked up, press **Right** again to put it in a folder. The list offers **Top level**, every folder and **New folder**, so a remote can move into or back out of any folder.
+- Press **Left** on an entry for more: **Add to favourites** or **Remove favourite**, **Move to...** and **New folder**. A folder offers **Rename folder**, **Delete folder** and **New folder**. Deleting a folder moves its remotes to the top level.
 
 The organisation is display only. It is kept in `/ir/suite/order.txt`; the remote files are never renamed or moved. If that file is missing or damaged, the remotes return to alphabetical order. **EDIT REMOTE** and **DELETE REMOTE** browse the same folders.
 
