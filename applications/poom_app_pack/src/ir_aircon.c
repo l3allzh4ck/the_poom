@@ -379,16 +379,148 @@ static esp_err_t encode_coolix_(const ir_aircon_state_t* state, ac_wave_t* wave)
     return ESP_OK;
 }
 
+/* ---- Mitsubishi Heavy Industries (152 bits, SRK..ZS/ZSX remotes) -------- */
+/*
+ * Untested on a unit. Layout and timings checked against public CC0 captures
+ * of an RKX502A001-type remote (SRK35ZS-W) in Flipper-IRDB: five fixed bytes,
+ * then seven (inverse, value) byte pairs, least significant bit first.
+ */
+
+static void mhi_pair_(uint8_t* frame, size_t index, uint8_t value)
+{
+    frame[index] = (uint8_t)~value;
+    frame[index + 1U] = value;
+}
+
+static esp_err_t encode_mhi152_(const ir_aircon_state_t* state, ac_wave_t* wave)
+{
+    static const ac_timing_t timing = {3200U, 1600U, 400U, 1200U, 400U};
+    static const uint8_t modes[IR_AIRCON_MODE_COUNT] = {1U, 4U, 2U, 3U};
+    static const uint8_t fans[IR_AIRCON_FAN_COUNT] = {0U, 1U, 2U, 3U};
+    uint8_t frame[19] = {0x52, 0xAE, 0xC3, 0x1A, 0xE5};
+    mhi_pair_(frame, 5, (uint8_t)((state->power ? 0x08U : 0U) | mode_code_(state, modes)));
+    mhi_pair_(frame, 7, (uint8_t)(clamp_temp_(state, 17U) - 17U));
+    mhi_pair_(frame, 9, fan_code_(state, fans));
+    mhi_pair_(frame, 11, 0x20); /* Vertical vane: remote default. */
+    mhi_pair_(frame, 13, 0x24); /* Horizontal vane: remote default. */
+    mhi_pair_(frame, 15, 0x00);
+    mhi_pair_(frame, 17, 0x81);
+
+    wave_header_(wave, &timing);
+    wave_bytes_lsb_(wave, &timing, frame, sizeof(frame));
+    wave_mark_(wave, timing.bit_mark);
+    return ESP_OK;
+}
+
+/* ---- Mitsubishi Heavy Industries (88 bits, SRK..ZJ remotes) ------------- */
+/* Untested on a unit. Checked against the CC0 SRK20ZJ-S captures in Flipper-IRDB. */
+
+static esp_err_t encode_mhi88_(const ir_aircon_state_t* state, ac_wave_t* wave)
+{
+    static const ac_timing_t timing = {3200U, 1550U, 440U, 1140U, 360U};
+    static const uint8_t modes[IR_AIRCON_MODE_COUNT] = {1U, 4U, 2U, 3U};
+    static const uint8_t fans[IR_AIRCON_FAN_COUNT] = {0U, 2U, 3U, 4U};
+    uint8_t frame[11] = {0x52, 0xAE, 0xC3, 0x26, 0xD9};
+    mhi_pair_(frame, 5, 0x84); /* Vanes: remote default. */
+    mhi_pair_(frame, 7, (uint8_t)((fan_code_(state, fans) << 5) | 0x18U));
+    mhi_pair_(frame, 9,
+              (uint8_t)(((clamp_temp_(state, 17U) - 17U) << 4) | (state->power ? 0x08U : 0U) |
+                        mode_code_(state, modes)));
+
+    wave_header_(wave, &timing);
+    wave_bytes_lsb_(wave, &timing, frame, sizeof(frame));
+    wave_mark_(wave, timing.bit_mark);
+    return ESP_OK;
+}
+
+/* ---- Samsung (power on/off message, three 56-bit sections) -------------- */
+/* Untested on a unit. Checked against the CC0 AR13TYHZCWKN and AR12K captures. */
+
+static unsigned popcount8_(uint8_t value)
+{
+    unsigned count = 0U;
+    for(; value; value &= (uint8_t)(value - 1U)) ++count;
+    return count;
+}
+
+static void samsung_checksum_(uint8_t* section)
+{
+    unsigned ones = popcount8_(section[0]) + popcount8_(section[1] & 0x0FU) + popcount8_(section[2] >> 4);
+    for(unsigned i = 3; i < 7U; ++i) ones += popcount8_(section[i]);
+    const uint8_t check = (uint8_t)~ones;
+    section[1] = (uint8_t)((section[1] & 0x0FU) | (check << 4));
+    section[2] = (uint8_t)((section[2] & 0xF0U) | (check >> 4));
+}
+
+static esp_err_t encode_samsung_(const ir_aircon_state_t* state, ac_wave_t* wave)
+{
+    static const ac_timing_t timing = {3000U, 8900U, 530U, 1460U, 460U};
+    static const uint8_t modes[IR_AIRCON_MODE_COUNT] = {1U, 4U, 2U, 3U};
+    static const uint8_t fans[IR_AIRCON_FAN_COUNT] = {0U, 2U, 4U, 5U};
+    uint8_t frame[21] = {
+        0x02, 0x02, 0x0F, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x02, 0x0F, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x02, 0xF0, 0x71,
+    };
+    uint8_t fan = fan_code_(state, fans);
+    if(state->mode == IR_AIRCON_MODE_FAN && fan == 0U) fan = 2U; /* Fan mode has no auto speed. */
+    frame[6] = state->power ? 0xF0U : 0xC0U;
+    frame[18] = (uint8_t)((clamp_temp_(state, IR_AIRCON_MIN_TEMP) - IR_AIRCON_MIN_TEMP) << 4);
+    frame[19] = (uint8_t)((mode_code_(state, modes) << 4) | (fan << 1) | 1U);
+    frame[20] = state->power ? 0xF0U : 0xC0U;
+    /* Swing off (high nibble of byte 16 is 0xF). */
+    for(unsigned i = 0; i < 3U; ++i) samsung_checksum_(frame + i * 7U);
+
+    wave_mark_(wave, 620U);
+    wave_space_(wave, 17800U);
+    for(unsigned i = 0; i < 3U; ++i)
+    {
+        wave_header_(wave, &timing);
+        wave_bytes_lsb_(wave, &timing, frame + i * 7U, 7);
+        wave_mark_(wave, timing.bit_mark);
+        if(i < 2U) wave_space_(wave, 2980U);
+    }
+    return ESP_OK;
+}
+
+/* ---- Haier (YR-W02 style remotes, 112 bits, MSB first) ------------------ */
+/* Untested on a unit. Checked against the CC0 AS18GD3HRA captures in Flipper-IRDB. */
+
+static esp_err_t encode_haier_(const ir_aircon_state_t* state, ac_wave_t* wave)
+{
+    static const ac_timing_t timing = {3030U, 4470U, 550U, 1667U, 550U};
+    static const uint8_t modes[IR_AIRCON_MODE_COUNT] = {1U, 4U, 2U, 6U};
+    static const uint8_t fans[IR_AIRCON_FAN_COUNT] = {5U, 3U, 2U, 1U};
+    uint8_t frame[14] = {0xA6};
+    frame[1] = (uint8_t)(((clamp_temp_(state, IR_AIRCON_MIN_TEMP) - IR_AIRCON_MIN_TEMP) << 4) | 0x02U);
+    frame[4] = state->power ? 0x40U : 0x00U;
+    frame[5] = (uint8_t)((state->mode == IR_AIRCON_MODE_DRY ? 5U : fan_code_(state, fans)) << 5);
+    frame[7] = (uint8_t)(mode_code_(state, modes) << 5);
+    frame[12] = 0x05; /* Power button: the frame carries the full state. */
+    frame[13] = sum_bytes_(frame, 13);
+
+    wave_mark_(wave, 3030U);
+    wave_space_(wave, 3090U);
+    wave_header_(wave, &timing);
+    wave_bytes_msb_(wave, &timing, frame, sizeof(frame));
+    wave_mark_(wave, timing.bit_mark);
+    return ESP_OK;
+}
+
 /* Sweep order: the brands most often found in Australian homes first. */
 static const ac_protocol_t s_protocols[] = {
     {"daikin", "Daikin", IR_AIRCON_MIN_TEMP, AC_CARRIER_HZ, encode_daikin_},
     {"mitsubishi", "Mitsubishi Elec", IR_AIRCON_MIN_TEMP, AC_CARRIER_HZ, encode_mitsubishi_},
+    {"mhi152", "Mitsu Heavy", 17U, AC_CARRIER_HZ, encode_mhi152_},
+    {"mhi88", "Mitsu Heavy 2", 17U, AC_CARRIER_HZ, encode_mhi88_},
     {"fujitsu", "Fujitsu", IR_AIRCON_MIN_TEMP, AC_CARRIER_HZ, encode_fujitsu_},
     {"panasonic", "Panasonic", IR_AIRCON_MIN_TEMP, AC_PANASONIC_CARRIER_HZ, encode_panasonic_},
     {"lg", "LG", IR_AIRCON_MIN_TEMP, AC_CARRIER_HZ, encode_lg_},
     {"toshiba", "Toshiba", 17U, AC_CARRIER_HZ, encode_toshiba_},
     {"midea", "Midea/Coolix", 17U, AC_CARRIER_HZ, encode_coolix_},
     {"gree", "Gree", IR_AIRCON_MIN_TEMP, AC_CARRIER_HZ, encode_gree_},
+    {"samsung", "Samsung", IR_AIRCON_MIN_TEMP, AC_CARRIER_HZ, encode_samsung_},
+    {"haier", "Haier", IR_AIRCON_MIN_TEMP, AC_CARRIER_HZ, encode_haier_},
 };
 
 #define AC_PROTOCOL_COUNT (sizeof(s_protocols) / sizeof(s_protocols[0]))
