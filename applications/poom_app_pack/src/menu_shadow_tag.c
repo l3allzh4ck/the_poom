@@ -5,8 +5,8 @@
  * @file menu_shadow_tag.c
  * @brief SHADOW TAG: tilt-ball hide and seek in the dark.
  *
- * The world is 256x128 pixels, four screens, and the camera keeps your ball
- * in the middle of the 128x64 OLED. The OLED is fed over a 100 kHz I2C bus,
+ * The world is 192x96 pixels (one and a half screens each way), and the
+ * camera keeps your ball in the middle of the 128x64 OLED. The OLED is fed over a 100 kHz I2C bus,
  * where a full frame takes about 90 ms but only the bytes that changed are
  * sent. So every pattern (the faint floor dots, the hatching inside walls,
  * the dithered light) is tied to the screen, not to the world. With the ball
@@ -20,7 +20,9 @@
  * The light is worked out per pixel: a floor pixel inside the light radius is
  * lit when the straight line from the light to it meets no wall, and its
  * brightness falls off with distance through a 4x4 ordered dither. Pixels the
- * walls hide stay dark, which gives the hard shadows.
+ * walls hide stay dark, which gives the hard shadows. In FIND the walls
+ * themselves only show where the light reaches them; in HIDE you know the
+ * map, so they always show.
  *
  * The computer ball walks a grid of nodes 8 pixels apart with a
  * breadth-first distance map.
@@ -69,13 +71,13 @@
 /* Screen and world, in pixels. */
 #define ST_SW (128)
 #define ST_SH (64)
-#define ST_WW (256)
-#define ST_WH (128)
+#define ST_WW (192)
+#define ST_WH (96)
 
-/* Wall blocks: 4x4 pixels, 64x32 of them, one uint64_t per row. */
+/* Wall blocks: 4x4 pixels, 48x24 of them, one uint64_t per row. */
 #define ST_BLK_SHIFT (2)
-#define ST_BW (64)
-#define ST_BH (32)
+#define ST_BW (48)
+#define ST_BH (24)
 
 /* Placement, in blocks. */
 #define ST_GAP (4)       /* floor kept between pieces and to the border: 16 px */
@@ -84,8 +86,8 @@
 #define ST_GEN_TRIES (24)
 
 /* Navigation grid for the computer ball: nodes every 8 px. */
-#define ST_NAV_NX (32)
-#define ST_NAV_NY (16)
+#define ST_NAV_NX (24)
+#define ST_NAV_NY (12)
 #define ST_NAV_SP (8)
 #define ST_NAV_OFF (4)
 #define ST_NAV_MAX (ST_NAV_NX * ST_NAV_NY)
@@ -100,8 +102,9 @@
 #define ST_R_HIDE (25)
 
 /* Ball physics, in pixels and seconds. */
-#define ST_ACCEL (260.0f) /* per g of tilt */
-#define ST_DRAG (1.6f)
+#define ST_ACCEL (420.0f) /* per g of tilt */
+#define ST_BRAKE (2.2f)  /* extra push while tilting against the roll */
+#define ST_DRAG (4.0f)
 #define ST_VMAX (75.0f)
 #define ST_DEADZONE (0.04f)
 #define ST_BUTTON_G (0.45f) /* arrows held stand in for this much tilt */
@@ -109,9 +112,9 @@
 #define ST_NUDGE (2)     /* pixels the ball may slip sideways round a corner */
 
 /* Computer ball. */
-#define ST_FLEE_SPEED (38.0f)
-#define ST_PATROL_SPEED (26.0f)
-#define ST_CHASE_SPEED (40.0f)
+#define ST_FLEE_SPEED (24.0f)
+#define ST_PATROL_SPEED (18.0f)
+#define ST_CHASE_SPEED (28.0f)
 #define ST_FLEE_HOLD_MS (2500U)
 #define ST_REPLAN_MS (300U)
 #define ST_HIDE_GRACE_MS (3000U)
@@ -312,8 +315,8 @@ static void st_read_imu_(void)
     memset(&d, 0, sizeof(d));
     if (poom_imu_stream_read_data(&d) && d.acceleration_fresh)
     {
-        s_acc[0] += 0.5f * ((d.acceleration_mg[0] / 1000.0f) - s_acc[0]);
-        s_acc[1] += 0.5f * ((d.acceleration_mg[1] / 1000.0f) - s_acc[1]);
+        s_acc[0] += 0.8f * ((d.acceleration_mg[0] / 1000.0f) - s_acc[0]);
+        s_acc[1] += 0.8f * ((d.acceleration_mg[1] / 1000.0f) - s_acc[1]);
     }
 }
 
@@ -368,10 +371,17 @@ static void st_fill_blocks_(int bx, int by, int bw, int bh, bool wall)
 
 /* A piece fits when it keeps ST_GAP blocks of floor to the border and to
  * every piece already placed, so every gap is at least 16 px wide. */
-static bool st_piece_fits_(const st_box_t *b)
+static bool st_piece_fits_(const st_box_t *b, bool edge_ok)
 {
-    if ((b->x < 1 + ST_GAP) || (b->y < 1 + ST_GAP) || (b->x + b->w > ST_BW - 1 - ST_GAP) ||
-        (b->y + b->h > ST_BH - 1 - ST_GAP))
+    /* Against the border is fine too, as long as there is no thin gap. */
+    const int right = ST_BW - 1 - (b->x + b->w);
+    const int bottom = ST_BH - 1 - (b->y + b->h);
+    if (!edge_ok && ((b->x == 1) || (b->y == 1) || (right == 0) || (bottom == 0)))
+    {
+        return false;
+    }
+    if ((b->x < 1) || (b->y < 1) || (right < 0) || (bottom < 0) || ((b->x > 1) && (b->x < 1 + ST_GAP)) ||
+        ((b->y > 1) && (b->y < 1 + ST_GAP)) || ((right > 0) && (right < ST_GAP)) || ((bottom > 0) && (bottom < ST_GAP)))
     {
         return false;
     }
@@ -388,20 +398,21 @@ static bool st_piece_fits_(const st_box_t *b)
     return true;
 }
 
-/* Finds a free spot for a w x h piece; true and fills *b when it found one. */
-static bool st_place_(int w, int h, st_box_t *b)
+/* Finds a free spot for a w x h piece; true and fills *b when it found one.
+ * edge_ok lets it stand against the border. */
+static bool st_place_(int w, int h, st_box_t *b, bool edge_ok)
 {
     if (s_piece_n >= ST_MAX_PIECES)
     {
         return false;
     }
-    for (int tries = 0; tries < 40; ++tries)
+    for (int tries = 0; tries < 60; ++tries)
     {
         b->w = (int8_t)w;
         b->h = (int8_t)h;
-        b->x = (int8_t)st_rand_range_(1 + ST_GAP, ST_BW - 1 - ST_GAP - w);
-        b->y = (int8_t)st_rand_range_(1 + ST_GAP, ST_BH - 1 - ST_GAP - h);
-        if (st_piece_fits_(b))
+        b->x = (int8_t)st_rand_range_(1, ST_BW - 1 - w);
+        b->y = (int8_t)st_rand_range_(1, ST_BH - 1 - h);
+        if (st_piece_fits_(b, edge_ok))
         {
             s_pieces[s_piece_n++] = *b;
             return true;
@@ -414,7 +425,7 @@ static bool st_place_(int w, int h, st_box_t *b)
 static void st_add_room_(void)
 {
     st_box_t b;
-    if (!st_place_(st_rand_range_(12, 16), st_rand_range_(9, 12), &b))
+    if (!st_place_(st_rand_range_(11, 14), st_rand_range_(9, 10), &b, false))
     {
         return;
     }
@@ -449,7 +460,7 @@ static void st_add_room_(void)
 static void st_add_corner_(void)
 {
     st_box_t b;
-    if (!st_place_(st_rand_range_(6, 12), st_rand_range_(5, 9), &b))
+    if (!st_place_(st_rand_range_(6, 10), st_rand_range_(5, 8), &b, false))
     {
         return;
     }
@@ -465,7 +476,7 @@ static void st_add_wall_(void)
 {
     st_box_t b;
     const bool across = (st_rand_(3U) != 0U);
-    const bool ok = across ? st_place_(st_rand_range_(7, 16), 1, &b) : st_place_(1, st_rand_range_(6, 12), &b);
+    const bool ok = across ? st_place_(st_rand_range_(7, 13), 1, &b, true) : st_place_(1, st_rand_range_(6, 10), &b, true);
     if (ok)
     {
         st_fill_blocks_(b.x, b.y, b.w, b.h, true);
@@ -476,7 +487,7 @@ static void st_add_wall_(void)
 static void st_add_box_(void)
 {
     st_box_t b;
-    if (st_place_(st_rand_range_(4, 7), st_rand_range_(3, 5), &b))
+    if (st_place_(st_rand_range_(4, 7), st_rand_range_(3, 5), &b, true))
     {
         st_fill_blocks_(b.x, b.y, b.w, b.h, true);
     }
@@ -494,22 +505,25 @@ static void st_gen_world_(void)
     s_wall[ST_BH - 1] = ~0ULL;
     s_piece_n = 0U;
 
-    const int rooms = (st_rand_(10U) < 7U) ? 1 : 2;
-    for (int i = 0; i < rooms; ++i)
+    if (st_rand_(10U) < 7U)
     {
         st_add_room_();
     }
-    const int corners = st_rand_range_(1, 3);
+    for (int i = 0; i < 2; ++i)
+    {
+        st_add_box_();
+    }
+    const int corners = st_rand_range_(1, 2);
     for (int i = 0; i < corners; ++i)
     {
         st_add_corner_();
     }
-    const int walls = st_rand_range_(2, 4);
+    const int walls = st_rand_range_(1, 3);
     for (int i = 0; i < walls; ++i)
     {
         st_add_wall_();
     }
-    for (int i = 0; i < 12; ++i)
+    for (int i = 0; i < 8; ++i)
     {
         st_add_box_();
     }
@@ -750,6 +764,79 @@ static inline int st_round_(float v)
     return (int)floorf(v + 0.5f);
 }
 
+/* Does the light at (x0,y0) reach the wall pixel (x1,y1)? True when the
+ * first wall block the line meets is the one (x1,y1) is in. */
+static bool st_los_wall_(int x0, int y0, int x1, int y1)
+{
+    const int dx = abs(x1 - x0);
+    const int dy = -abs(y1 - y0);
+    const int sx = (x0 < x1) ? 1 : -1;
+    const int sy = (y0 < y1) ? 1 : -1;
+    const int tbx = x1 >> ST_BLK_SHIFT;
+    const int tby = y1 >> ST_BLK_SHIFT;
+    int err = dx + dy;
+    while ((x0 != x1) || (y0 != y1))
+    {
+        const int e2 = 2 * err;
+        if (e2 >= dy)
+        {
+            err += dy;
+            x0 += sx;
+        }
+        if (e2 <= dx)
+        {
+            err += dx;
+            y0 += sy;
+        }
+        if (st_wall_px_(x0, y0))
+        {
+            return ((x0 >> ST_BLK_SHIFT) == tbx) && ((y0 >> ST_BLK_SHIFT) == tby);
+        }
+    }
+    return true;
+}
+
+/* Marks in vis[] the wall blocks the light at (lx,ly) reaches: a block is
+ * lit when its centre or the middle of any of its sides is in sight and
+ * within the radius. Whole blocks keep long walls from flickering where the
+ * line only grazes them. */
+static void st_lit_blocks_(int lx, int ly, uint64_t *vis)
+{
+    static const int8_t pts[5][2] = {{2, 2}, {2, 0}, {2, 3}, {0, 2}, {3, 2}};
+    memset(vis, 0, sizeof(uint64_t) * ST_BH);
+    const int r = s_r + 4;
+    int bx0 = (lx - r) >> ST_BLK_SHIFT;
+    int by0 = (ly - r) >> ST_BLK_SHIFT;
+    int bx1 = (lx + r) >> ST_BLK_SHIFT;
+    int by1 = (ly + r) >> ST_BLK_SHIFT;
+    if (bx0 < 0) bx0 = 0;
+    if (by0 < 0) by0 = 0;
+    if (bx1 > ST_BW - 1) bx1 = ST_BW - 1;
+    if (by1 > ST_BH - 1) by1 = ST_BH - 1;
+    for (int by = by0; by <= by1; ++by)
+    {
+        for (int bx = bx0; bx <= bx1; ++bx)
+        {
+            if (((s_wall[by] >> bx) & 1ULL) == 0ULL)
+            {
+                continue;
+            }
+            for (int k = 0; k < 5; ++k)
+            {
+                const int x = (bx << ST_BLK_SHIFT) + pts[k][0];
+                const int y = (by << ST_BLK_SHIFT) + pts[k][1];
+                const int dx = x - lx;
+                const int dy = y - ly;
+                if (((dx * dx + dy * dy) <= s_r2) && st_los_wall_(lx, ly, x, y))
+                {
+                    vis[by] |= (1ULL << bx);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /* Can a light at (lx,ly) see the point (x,y) brightly enough? */
 static bool st_lit_point_(float lx, float ly, float x, float y)
 {
@@ -831,12 +918,19 @@ static void st_render_world_(uint8_t *buf, float lxf, float lyf)
     const int lwy = st_round_(lyf);
     const int lx = lwx - s_cam_x;
     const int ly = lwy - s_cam_y;
+    const bool hide_walls = (s_mode == ST_MODE_FIND);
+    static uint64_t vis[ST_BH];
+    if (hide_walls)
+    {
+        st_lit_blocks_(lwx, lwy, vis);
+    }
 
     memset(buf, 0, (ARDUBOY_WIDTH * ARDUBOY_HEIGHT) / 8);
 
     /* Walls and the faint floor. A wall pixel next to floor is its outline
      * (with the outside corners cut, so every box looks rounded); the inside
-     * is hatched, densely within the light and sparsely outside it. */
+     * is hatched, densely within the light and sparsely outside it. In FIND
+     * a wall pixel only shows when the light reaches its block. */
     for (int sy = 0; sy < ST_SH; ++sy)
     {
         const int wy = sy + s_cam_y;
@@ -851,15 +945,24 @@ static void st_render_world_(uint8_t *buf, float lxf, float lyf)
                 }
                 continue;
             }
+            const int dx = sx - lx;
+            const int dy = sy - ly;
+            const bool near = (dx * dx + dy * dy) <= s_r2;
+            if (hide_walls && (((vis[wy >> ST_BLK_SHIFT] >> (wx >> ST_BLK_SHIFT)) & 1ULL) == 0ULL))
+            {
+                /* A wall in the dark looks just like dark floor. */
+                if (s_bayer[sy & 3][sx & 3] == 0U)
+                {
+                    st_px_on_(buf, sx, sy);
+                }
+                continue;
+            }
             const bool u = st_wall_px_(wx, wy - 1);
             const bool d = st_wall_px_(wx, wy + 1);
             const bool l = st_wall_px_(wx - 1, wy);
             const bool r = st_wall_px_(wx + 1, wy);
             if (u && d && l && r)
             {
-                const int dx = sx - lx;
-                const int dy = sy - ly;
-                const bool near = (dx * dx + dy * dy) <= s_r2;
                 if (near ? (((sx + sy) & 1) == 0) : (s_bayer[sy & 3][sx & 3] < 3U))
                 {
                     st_px_on_(buf, sx, sy);
@@ -1172,8 +1275,12 @@ static void st_update_ball_(float dt)
     if (s_held & (1U << BUTTON_UP)) gy -= ST_BUTTON_G;
     if (s_held & (1U << BUTTON_DOWN)) gy += ST_BUTTON_G;
 
-    s_ball.vx += gx * ST_ACCEL * dt;
-    s_ball.vy += gy * ST_ACCEL * dt;
+    /* Tilting against the way the ball rolls pushes harder, so it turns
+     * round quickly without making small tilts twitchy. */
+    const float kx = ((gx * s_ball.vx) < 0.0f) ? ST_BRAKE : 1.0f;
+    const float ky = ((gy * s_ball.vy) < 0.0f) ? ST_BRAKE : 1.0f;
+    s_ball.vx += gx * ST_ACCEL * kx * dt;
+    s_ball.vy += gy * ST_ACCEL * ky * dt;
     s_ball.vx -= s_ball.vx * ST_DRAG * dt;
     s_ball.vy -= s_ball.vy * ST_DRAG * dt;
     const float sp2 = s_ball.vx * s_ball.vx + s_ball.vy * s_ball.vy;

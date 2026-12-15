@@ -16,11 +16,11 @@ extern "C" {
 /**
  * @brief Opens SHADOW TAG.
  *
- * Tilt the POOM to roll a ball round a world four screens big, made of
- * boxes, walls and rooms with wide doorways, new every round. The screen
- * follows your ball. A light travels with whoever is seeking: it fades out
- * with distance and the walls cast hard shadows, so the seeker only sees
- * what the light reaches.
+ * Tilt the POOM to roll a ball round a world a bit bigger than the screen,
+ * made of boxes, walls and rooms with wide doorways, new every round. The
+ * screen follows your ball. A light travels with whoever is seeking: it fades
+ * out with distance and the walls cast hard shadows, so the seeker only sees
+ * what the light reaches, walls included.
  *
  * FIND: the computer ball hides in the dark and runs when your light lands
  * on it. Roll into it to tag it.
