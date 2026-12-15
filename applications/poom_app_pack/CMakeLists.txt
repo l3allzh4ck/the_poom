@@ -22,6 +22,7 @@ list(APPEND POOM_APP_PACK_SRCS
     "${COMPONENT_DIR}/src/menu_chess_link.c"
     "${COMPONENT_DIR}/src/chess_rules.c"
     "${COMPONENT_DIR}/src/menu_shadow_tag.c"
+    "${COMPONENT_DIR}/src/menu_tether.c"
 )
 
 if(NOT CONFIG_ZB_ENABLED)

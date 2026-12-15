@@ -67,6 +67,7 @@
 #include "menu_poom_link.h"
 #include "menu_chess_link.h"
 #include "menu_shadow_tag.h"
+#include "menu_tether.h"
 #include "menu_poomgotchi.h"
 #include "menu_poom_droneid.h"
 #include "menu_poom_drone_scan.h"
@@ -1011,6 +1012,18 @@ static void action_shadow_tag_(void)
 }
 
 /**
+ * @brief Internal helper for `action_tether`.
+ *
+ * @return void
+ */
+static void action_tether_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_tether_show();
+}
+
+/**
  * @brief Internal helper for `action_files`.
  *
  * @return void
@@ -1354,6 +1367,7 @@ static const poom_menu_item_t s_apps_gamer[] = {
     {"WII", action_wii_},
     {"CHESS LINK", action_chess_link_},
     {"SHADOW TAG", action_shadow_tag_},
+    {"TETHER", action_tether_},
 };
 
 static const poom_menu_item_t s_apps_maker[] = {
