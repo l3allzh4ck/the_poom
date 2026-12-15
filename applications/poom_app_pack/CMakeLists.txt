@@ -68,6 +68,7 @@ set(POOM_APP_PACK_REQUIRES
     poom_buz_theme
     poom_drone
     poom_drone_emul
+    poom_espnow
     poom_ieee802154_sniffer
     poom_zigbee
     poom_web

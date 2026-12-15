@@ -64,6 +64,7 @@
 #include "menu_nfc_tuning.h"
 #include "menu_plot.h"
 #include "menu_poom_pcap.h"
+#include "menu_poom_link.h"
 #include "menu_poomgotchi.h"
 #include "menu_poom_droneid.h"
 #include "menu_poom_drone_scan.h"
@@ -972,6 +973,18 @@ static void action_edge_ai_(void)
 }
 
 /**
+ * @brief Internal helper for `action_poom_link`.
+ *
+ * @return void
+ */
+static void action_poom_link_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_poom_link_show();
+}
+
+/**
  * @brief Internal helper for `action_files`.
  *
  * @return void
@@ -1324,6 +1337,7 @@ static const poom_menu_item_t s_apps_maker[] = {
     {"I2C", action_i2c_scan_},
     {"LUA", action_lua_},
     {"EDGE AI", action_edge_ai_},
+    {"POOM LINK", action_poom_link_},
 };
 
 static const poom_menu_item_t s_apps_settings[] = {
