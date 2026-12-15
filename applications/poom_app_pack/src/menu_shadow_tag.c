@@ -8,8 +8,8 @@
  * The world is 192x96 pixels (one and a half screens each way), and the
  * camera keeps your ball in the middle of the 128x64 OLED. The OLED is fed over a 100 kHz I2C bus,
  * where a full frame takes about 90 ms but only the bytes that changed are
- * sent. So every pattern (the faint floor dots, the hatching inside walls,
- * the dithered light) is tied to the screen, not to the world. With the ball
+ * sent. So every pattern (the hatching inside walls, the dithered light) is
+ * tied to the screen, not to the world, and the dark floor is plain black. With the ball
  * held in the middle, the light circle stays put on screen and only the
  * walls and their shadows move, which keeps each frame small.
  *
@@ -927,7 +927,7 @@ static void st_render_world_(uint8_t *buf, float lxf, float lyf)
 
     memset(buf, 0, (ARDUBOY_WIDTH * ARDUBOY_HEIGHT) / 8);
 
-    /* Walls and the faint floor. A wall pixel next to floor is its outline
+    /* Walls. A wall pixel next to floor is its outline
      * (with the outside corners cut, so every box looks rounded); the inside
      * is hatched, densely within the light and sparsely outside it. In FIND
      * a wall pixel only shows when the light reaches its block. */
@@ -939,23 +939,14 @@ static void st_render_world_(uint8_t *buf, float lxf, float lyf)
             const int wx = sx + s_cam_x;
             if (!st_wall_px_(wx, wy))
             {
-                if (s_bayer[sy & 3][sx & 3] == 0U)
-                {
-                    st_px_on_(buf, sx, sy);
-                }
-                continue;
+                continue; /* the dark floor is plain black */
             }
             const int dx = sx - lx;
             const int dy = sy - ly;
             const bool near = (dx * dx + dy * dy) <= s_r2;
             if (hide_walls && (((vis[wy >> ST_BLK_SHIFT] >> (wx >> ST_BLK_SHIFT)) & 1ULL) == 0ULL))
             {
-                /* A wall in the dark looks just like dark floor. */
-                if (s_bayer[sy & 3][sx & 3] == 0U)
-                {
-                    st_px_on_(buf, sx, sy);
-                }
-                continue;
+                continue; /* a wall in the dark is as black as the floor */
             }
             const bool u = st_wall_px_(wx, wy - 1);
             const bool d = st_wall_px_(wx, wy + 1);
