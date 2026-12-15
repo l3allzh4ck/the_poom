@@ -65,6 +65,7 @@
 #include "menu_plot.h"
 #include "menu_poom_pcap.h"
 #include "menu_poom_link.h"
+#include "menu_chess_link.h"
 #include "menu_poomgotchi.h"
 #include "menu_poom_droneid.h"
 #include "menu_poom_drone_scan.h"
@@ -985,6 +986,18 @@ static void action_poom_link_(void)
 }
 
 /**
+ * @brief Internal helper for `action_chess_link`.
+ *
+ * @return void
+ */
+static void action_chess_link_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_chess_link_show();
+}
+
+/**
  * @brief Internal helper for `action_files`.
  *
  * @return void
@@ -1326,6 +1339,7 @@ static const poom_menu_item_t s_apps_gamer[] = {
     //{"BREAKOUT", action_breakout_},
     {"TINY CONTROL", action_tiny_control_},
     {"WII", action_wii_},
+    {"CHESS LINK", action_chess_link_},
 };
 
 static const poom_menu_item_t s_apps_maker[] = {
