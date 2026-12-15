@@ -5,19 +5,25 @@
  * @file menu_shadow_tag.c
  * @brief SHADOW TAG: tilt-ball hide and seek in the dark.
  *
- * The whole map fits on the screen (112x64 play area plus a 16 pixel strip on
- * the right for the time). The camera never moves, because the OLED is fed
- * over a 100 kHz I2C bus: a full frame takes about 90 ms, while a frame where
- * only the area round the light changed goes out in a fraction of that.
+ * The world is 256x128 pixels, four screens, and the camera keeps your ball
+ * in the middle of the 128x64 OLED. The OLED is fed over a 100 kHz I2C bus,
+ * where a full frame takes about 90 ms but only the bytes that changed are
+ * sent. So every pattern (the faint floor dots, the hatching inside walls,
+ * the dithered light) is tied to the screen, not to the world. With the ball
+ * held in the middle, the light circle stays put on screen and only the
+ * walls and their shadows move, which keeps each frame small.
  *
- * Walls live on a 2 pixel block grid. The light is worked out per pixel:
- * a pixel inside the light radius is lit when the straight line from the
- * light to it meets no wall, and its brightness falls off with distance
- * through a 4x4 ordered dither, which is the nearest a 1-bit screen gets to
- * a soft glow. Pixels the walls hide stay dark, which gives the hard shadows.
+ * Walls live on a 4 pixel block grid: boxes, straight walls, corners and
+ * rooms with wide doorways, placed at random each round with at least 16
+ * pixels (three ball widths) of floor between any two of them.
  *
- * The computer ball walks a coarse grid of nodes (maze cells, or every 4
- * pixels in the arena) with a breadth-first distance map.
+ * The light is worked out per pixel: a floor pixel inside the light radius is
+ * lit when the straight line from the light to it meets no wall, and its
+ * brightness falls off with distance through a 4x4 ordered dither. Pixels the
+ * walls hide stay dark, which gives the hard shadows.
+ *
+ * The computer ball walks a grid of nodes 8 pixels apart with a
+ * breadth-first distance map.
  */
 
 #include "menu_shadow_tag.h"
@@ -60,25 +66,29 @@
 #define ST_QUEUE_DEPTH (12U)
 #define ST_FRAME_MS (25U)
 
-/* Geometry. */
-#define ST_PLAY_W (112)
-#define ST_H (64)
-#define ST_MAP_H (62) /* the bottom 2 rows are wall but not drawn */
-#define ST_BW (56) /* 2-pixel blocks across the play area */
+/* Screen and world, in pixels. */
+#define ST_SW (128)
+#define ST_SH (64)
+#define ST_WW (256)
+#define ST_WH (128)
+
+/* Wall blocks: 4x4 pixels, 64x32 of them, one uint64_t per row. */
+#define ST_BLK_SHIFT (2)
+#define ST_BW (64)
 #define ST_BH (32)
-#define ST_HUD_X (115)
 
-/* Maze: 11x6 cells, 8-pixel corridors, 2-pixel walls. */
-#define ST_MZ_W (11)
-#define ST_MZ_H (6)
-#define ST_MZ_EXTRA_PCT (18U)
+/* Placement, in blocks. */
+#define ST_GAP (4)       /* floor kept between pieces and to the border: 16 px */
+#define ST_DOOR (5)      /* room doorways: 20 px */
+#define ST_MAX_PIECES (16U)
+#define ST_GEN_TRIES (24)
 
-/* Arena: rounded blocks with at least 10 pixels between them. */
-#define ST_AR_MAX_RECTS (9U)
-#define ST_AR_GAP (5)
-
-/* Navigation grid for the computer ball. */
-#define ST_NAV_MAX (28 * 15)
+/* Navigation grid for the computer ball: nodes every 8 px. */
+#define ST_NAV_NX (32)
+#define ST_NAV_NY (16)
+#define ST_NAV_SP (8)
+#define ST_NAV_OFF (4)
+#define ST_NAV_MAX (ST_NAV_NX * ST_NAV_NY)
 #define ST_NAV_E (0x01U)
 #define ST_NAV_S (0x02U)
 #define ST_NAV_OK (0x10U)
@@ -86,8 +96,8 @@
 
 /* Light. */
 #define ST_R_MAX (30)
-#define ST_R_FIND (26)
-#define ST_R_HIDE (24)
+#define ST_R_FIND (27)
+#define ST_R_HIDE (25)
 
 /* Ball physics, in pixels and seconds. */
 #define ST_ACCEL (260.0f) /* per g of tilt */
@@ -96,11 +106,12 @@
 #define ST_DEADZONE (0.04f)
 #define ST_BUTTON_G (0.45f) /* arrows held stand in for this much tilt */
 #define ST_TAG_D2 (25.0f)
+#define ST_NUDGE (2)     /* pixels the ball may slip sideways round a corner */
 
 /* Computer ball. */
-#define ST_FLEE_SPEED (36.0f)
-#define ST_PATROL_SPEED (22.0f)
-#define ST_CHASE_SPEED (38.0f)
+#define ST_FLEE_SPEED (38.0f)
+#define ST_PATROL_SPEED (26.0f)
+#define ST_CHASE_SPEED (40.0f)
 #define ST_FLEE_HOLD_MS (2500U)
 #define ST_REPLAN_MS (300U)
 #define ST_HIDE_GRACE_MS (3000U)
@@ -111,17 +122,13 @@
 #define ST_NVS_KEY "tilt"
 #define ST_TILT_DEFAULT (1U)
 
+#define ST_MENU_ROWS (2U)
+
 typedef enum
 {
     ST_MODE_FIND = 0,
     ST_MODE_HIDE,
 } st_mode_t;
-
-typedef enum
-{
-    ST_MAP_MAZE = 0,
-    ST_MAP_ARENA,
-} st_map_t;
 
 typedef enum
 {
@@ -152,13 +159,14 @@ typedef struct
     uint32_t ts_ms;
 } st_button_msg_t;
 
+/* A piece's bounding box, in blocks. */
 typedef struct
 {
-    uint8_t bx;
-    uint8_t by;
-    uint8_t bw;
-    uint8_t bh;
-} st_rect_t;
+    int8_t x;
+    int8_t y;
+    int8_t w;
+    int8_t h;
+} st_box_t;
 
 typedef struct
 {
@@ -202,18 +210,16 @@ static const uint8_t s_ball_solid[5] = {0x0EU, 0x1FU, 0x1FU, 0x1FU, 0x0EU};
 static const uint8_t s_ball_ring[5] = {0x0EU, 0x11U, 0x15U, 0x11U, 0x0EU};
 
 static const char *const s_mode_names[2] = {"FIND", "HIDE"};
-static const char *const s_map_names[2] = {"MAZE", "ARENA"};
 
 static TaskHandle_t s_task = NULL;
 
-/* Map. A set bit is a wall block. Bits 56-63 (the HUD strip) are always set. */
+/* Map. A set bit is a wall block. */
 static uint64_t s_wall[ST_BH];
-static uint64_t s_seen[ST_BH];
-static st_rect_t s_rects[ST_AR_MAX_RECTS];
-static uint8_t s_rect_n = 0U;
+static st_box_t s_pieces[ST_MAX_PIECES];
+static uint8_t s_piece_n = 0U;
 
 /* Navigation. */
-static st_nav_t s_nav;
+static st_nav_t s_nav = {ST_NAV_NX, ST_NAV_NY, ST_NAV_SP, ST_NAV_OFF};
 static uint8_t s_node[ST_NAV_MAX];
 static uint16_t s_dist[ST_NAV_MAX];
 static uint16_t s_queue[ST_NAV_MAX];
@@ -225,13 +231,14 @@ static int s_r2 = ST_R_FIND * ST_R_FIND;
 
 /* Settings and round. */
 static st_mode_t s_mode = ST_MODE_FIND;
-static st_map_t s_map = ST_MAP_MAZE;
 static uint8_t s_tilt = ST_TILT_DEFAULT;
 static st_ball_t s_ball;
 static st_npc_t s_npc;
 static uint32_t s_round_ms = 0U;
 static uint32_t s_end_time_ms = 0U;
 static st_end_t s_end = ST_END_TAGGED;
+static int s_cam_x = 0;
+static int s_cam_y = 0;
 
 /* Tilt, in g. */
 static float s_acc[2] = {0.0f, 0.0f};
@@ -247,6 +254,11 @@ static uint32_t st_now_ms_(void)
 static uint32_t st_rand_(uint32_t n)
 {
     return (n == 0U) ? 0U : (esp_random() % n);
+}
+
+static int st_rand_range_(int lo, int hi)
+{
+    return (hi <= lo) ? lo : (lo + (int)st_rand_((uint32_t)(hi - lo + 1)));
 }
 
 static void st_beep_(uint32_t hz, uint32_t ms)
@@ -325,183 +337,183 @@ static void st_recenter_(void)
 
 static inline bool st_wall_px_(int x, int y)
 {
-    if (((unsigned)x >= (unsigned)ST_PLAY_W) || ((unsigned)y >= (unsigned)ST_H))
+    if (((unsigned)x >= (unsigned)ST_WW) || ((unsigned)y >= (unsigned)ST_WH))
     {
         return true;
     }
-    return ((s_wall[y >> 1] >> (x >> 1)) & 1ULL) != 0ULL;
+    return ((s_wall[y >> ST_BLK_SHIFT] >> (x >> ST_BLK_SHIFT)) & 1ULL) != 0ULL;
 }
 
-static inline void st_set_block_(int bx, int by, bool wall)
+static void st_fill_blocks_(int bx, int by, int bw, int bh, bool wall)
 {
-    if (wall)
+    for (int y = by; y < by + bh; ++y)
     {
-        s_wall[by] |= (1ULL << bx);
+        for (int x = bx; x < bx + bw; ++x)
+        {
+            if (((unsigned)x >= (unsigned)ST_BW) || ((unsigned)y >= (unsigned)ST_BH))
+            {
+                continue;
+            }
+            if (wall)
+            {
+                s_wall[y] |= (1ULL << x);
+            }
+            else
+            {
+                s_wall[y] &= ~(1ULL << x);
+            }
+        }
     }
-    else
+}
+
+/* A piece fits when it keeps ST_GAP blocks of floor to the border and to
+ * every piece already placed, so every gap is at least 16 px wide. */
+static bool st_piece_fits_(const st_box_t *b)
+{
+    if ((b->x < 1 + ST_GAP) || (b->y < 1 + ST_GAP) || (b->x + b->w > ST_BW - 1 - ST_GAP) ||
+        (b->y + b->h > ST_BH - 1 - ST_GAP))
     {
-        s_wall[by] &= ~(1ULL << bx);
+        return false;
+    }
+    for (uint8_t i = 0U; i < s_piece_n; ++i)
+    {
+        const st_box_t *p = &s_pieces[i];
+        const bool apart = (b->x >= p->x + p->w + ST_GAP) || (p->x >= b->x + b->w + ST_GAP) ||
+                           (b->y >= p->y + p->h + ST_GAP) || (p->y >= b->y + b->h + ST_GAP);
+        if (!apart)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Finds a free spot for a w x h piece; true and fills *b when it found one. */
+static bool st_place_(int w, int h, st_box_t *b)
+{
+    if (s_piece_n >= ST_MAX_PIECES)
+    {
+        return false;
+    }
+    for (int tries = 0; tries < 40; ++tries)
+    {
+        b->w = (int8_t)w;
+        b->h = (int8_t)h;
+        b->x = (int8_t)st_rand_range_(1 + ST_GAP, ST_BW - 1 - ST_GAP - w);
+        b->y = (int8_t)st_rand_range_(1 + ST_GAP, ST_BH - 1 - ST_GAP - h);
+        if (st_piece_fits_(b))
+        {
+            s_pieces[s_piece_n++] = *b;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A room: a 1-block outline with two doorways on different sides. */
+static void st_add_room_(void)
+{
+    st_box_t b;
+    if (!st_place_(st_rand_range_(12, 16), st_rand_range_(9, 12), &b))
+    {
+        return;
+    }
+    st_fill_blocks_(b.x, b.y, b.w, 1, true);
+    st_fill_blocks_(b.x, b.y + b.h - 1, b.w, 1, true);
+    st_fill_blocks_(b.x, b.y, 1, b.h, true);
+    st_fill_blocks_(b.x + b.w - 1, b.y, 1, b.h, true);
+
+    const int first = (int)st_rand_(4U);
+    const int second = (first + 1 + (int)st_rand_(3U)) % 4;
+    const int sides[2] = {first, second};
+    for (int i = 0; i < 2; ++i)
+    {
+        if (sides[i] < 2)
+        {
+            /* Top or bottom. */
+            const int dx = st_rand_range_(b.x + 2, b.x + b.w - 2 - ST_DOOR);
+            const int dy = (sides[i] == 0) ? b.y : (b.y + b.h - 1);
+            st_fill_blocks_(dx, dy, ST_DOOR, 1, false);
+        }
+        else
+        {
+            /* Left or right. */
+            const int dy = st_rand_range_(b.y + 2, b.y + b.h - 2 - ST_DOOR);
+            const int dx = (sides[i] == 2) ? b.x : (b.x + b.w - 1);
+            st_fill_blocks_(dx, dy, 1, ST_DOOR, false);
+        }
     }
 }
 
-static void st_clear_seen_(void)
+/* A corner: two arms, 1 block thick, meeting at one corner of the box. */
+static void st_add_corner_(void)
 {
-    memset(s_seen, 0, sizeof(s_seen));
+    st_box_t b;
+    if (!st_place_(st_rand_range_(6, 12), st_rand_range_(5, 9), &b))
+    {
+        return;
+    }
+    const uint32_t k = st_rand_(4U);
+    const int row = ((k & 1U) != 0U) ? (b.y + b.h - 1) : b.y;
+    const int col = ((k & 2U) != 0U) ? (b.x + b.w - 1) : b.x;
+    st_fill_blocks_(b.x, row, b.w, 1, true);
+    st_fill_blocks_(col, b.y, 1, b.h, true);
 }
 
-static void st_gen_maze_(void)
+/* A straight wall, 1 block thick. */
+static void st_add_wall_(void)
 {
-    static uint8_t visited[ST_MZ_W * ST_MZ_H];
-    static uint8_t stack[ST_MZ_W * ST_MZ_H];
-    static bool open_e[ST_MZ_W * ST_MZ_H];
-    static bool open_s[ST_MZ_W * ST_MZ_H];
+    st_box_t b;
+    const bool across = (st_rand_(3U) != 0U);
+    const bool ok = across ? st_place_(st_rand_range_(7, 16), 1, &b) : st_place_(1, st_rand_range_(6, 12), &b);
+    if (ok)
+    {
+        st_fill_blocks_(b.x, b.y, b.w, b.h, true);
+    }
+}
 
+/* A solid box, never smaller than 16x12 px. */
+static void st_add_box_(void)
+{
+    st_box_t b;
+    if (st_place_(st_rand_range_(4, 7), st_rand_range_(3, 5), &b))
+    {
+        st_fill_blocks_(b.x, b.y, b.w, b.h, true);
+    }
+}
+
+static void st_gen_world_(void)
+{
+    /* Floor with a 1-block border. */
+    const uint64_t edges = 1ULL | (1ULL << (ST_BW - 1));
     for (int r = 0; r < ST_BH; ++r)
     {
-        s_wall[r] = ~0ULL;
-    }
-    memset(visited, 0, sizeof(visited));
-    memset(open_e, 0, sizeof(open_e));
-    memset(open_s, 0, sizeof(open_s));
-
-    /* Cell interiors. */
-    for (int r = 0; r < ST_MZ_H; ++r)
-    {
-        for (int c = 0; c < ST_MZ_W; ++c)
-        {
-            for (int by = r * 5 + 1; by <= r * 5 + 4; ++by)
-            {
-                for (int bx = c * 5 + 1; bx <= c * 5 + 4; ++bx)
-                {
-                    st_set_block_(bx, by, false);
-                }
-            }
-        }
-    }
-
-    /* Depth-first maze. */
-    int sp = 0;
-    int cell = (int)st_rand_(ST_MZ_W * ST_MZ_H);
-    visited[cell] = 1U;
-    stack[sp++] = (uint8_t)cell;
-    while (sp > 0)
-    {
-        cell = stack[sp - 1];
-        const int c = cell % ST_MZ_W;
-        const int r = cell / ST_MZ_W;
-        int opts[4];
-        int n = 0;
-        if ((c > 0) && !visited[cell - 1]) opts[n++] = 0;
-        if ((c < ST_MZ_W - 1) && !visited[cell + 1]) opts[n++] = 1;
-        if ((r > 0) && !visited[cell - ST_MZ_W]) opts[n++] = 2;
-        if ((r < ST_MZ_H - 1) && !visited[cell + ST_MZ_W]) opts[n++] = 3;
-        if (n == 0)
-        {
-            --sp;
-            continue;
-        }
-        int nb = cell;
-        switch (opts[st_rand_((uint32_t)n)])
-        {
-            case 0: nb = cell - 1; open_e[nb] = true; break;
-            case 1: nb = cell + 1; open_e[cell] = true; break;
-            case 2: nb = cell - ST_MZ_W; open_s[nb] = true; break;
-            default: nb = cell + ST_MZ_W; open_s[cell] = true; break;
-        }
-        visited[nb] = 1U;
-        stack[sp++] = (uint8_t)nb;
-    }
-
-    /* Knock out a few more walls so there are loops to run round. */
-    for (int r = 0; r < ST_MZ_H; ++r)
-    {
-        for (int c = 0; c < ST_MZ_W; ++c)
-        {
-            const int i = r * ST_MZ_W + c;
-            if ((c < ST_MZ_W - 1) && !open_e[i] && (st_rand_(100U) < ST_MZ_EXTRA_PCT)) open_e[i] = true;
-            if ((r < ST_MZ_H - 1) && !open_s[i] && (st_rand_(100U) < ST_MZ_EXTRA_PCT)) open_s[i] = true;
-        }
-    }
-
-    for (int r = 0; r < ST_MZ_H; ++r)
-    {
-        for (int c = 0; c < ST_MZ_W; ++c)
-        {
-            const int i = r * ST_MZ_W + c;
-            if (open_e[i])
-            {
-                for (int by = r * 5 + 1; by <= r * 5 + 4; ++by) st_set_block_(c * 5 + 5, by, false);
-            }
-            if (open_s[i])
-            {
-                for (int bx = c * 5 + 1; bx <= c * 5 + 4; ++bx) st_set_block_(bx, r * 5 + 5, false);
-            }
-        }
-    }
-
-    s_nav.nx = ST_MZ_W;
-    s_nav.ny = ST_MZ_H;
-    s_nav.sp = 10U;
-    s_nav.off = 6U;
-    s_rect_n = 0U;
-}
-
-static bool st_rects_clash_(const st_rect_t *a, const st_rect_t *b)
-{
-    return !(((int)a->bx >= (int)b->bx + (int)b->bw + ST_AR_GAP) || ((int)b->bx >= (int)a->bx + (int)a->bw + ST_AR_GAP) ||
-             ((int)a->by >= (int)b->by + (int)b->bh + ST_AR_GAP) || ((int)b->by >= (int)a->by + (int)a->bh + ST_AR_GAP));
-}
-
-static void st_gen_arena_(void)
-{
-    const uint64_t hud = ~((1ULL << ST_BW) - 1ULL);
-    for (int r = 0; r < ST_BH; ++r)
-    {
-        s_wall[r] = hud | 1ULL | (1ULL << (ST_BW - 1));
+        s_wall[r] = edges;
     }
     s_wall[0] = ~0ULL;
-    s_wall[30] = ~0ULL;
-    s_wall[31] = ~0ULL;
+    s_wall[ST_BH - 1] = ~0ULL;
+    s_piece_n = 0U;
 
-    s_rect_n = 0U;
-    for (int tries = 0; (tries < 400) && (s_rect_n < ST_AR_MAX_RECTS); ++tries)
+    const int rooms = (st_rand_(10U) < 7U) ? 1 : 2;
+    for (int i = 0; i < rooms; ++i)
     {
-        st_rect_t r;
-        r.bw = (uint8_t)(3U + st_rand_(3U));
-        r.bh = (uint8_t)(3U + st_rand_(2U));
-        /* Keep 10 pixels to the border too. */
-        const int x_lo = 1 + ST_AR_GAP;
-        const int x_hi = (ST_BW - 1 - ST_AR_GAP) - (int)r.bw;
-        const int y_lo = 1 + ST_AR_GAP;
-        const int y_hi = (30 - ST_AR_GAP) - (int)r.bh;
-        r.bx = (uint8_t)(x_lo + (int)st_rand_((uint32_t)(x_hi - x_lo + 1)));
-        r.by = (uint8_t)(y_lo + (int)st_rand_((uint32_t)(y_hi - y_lo + 1)));
-        bool ok = true;
-        for (uint8_t i = 0U; (i < s_rect_n) && ok; ++i)
-        {
-            ok = !st_rects_clash_(&r, &s_rects[i]);
-        }
-        if (!ok)
-        {
-            continue;
-        }
-        s_rects[s_rect_n++] = r;
-        for (int by = r.by; by < r.by + r.bh; ++by)
-        {
-            for (int bx = r.bx; bx < r.bx + r.bw; ++bx)
-            {
-                st_set_block_(bx, by, true);
-            }
-        }
+        st_add_room_();
     }
-
-    s_nav.nx = 28U;
-    s_nav.ny = 15U;
-    s_nav.sp = 4U;
-    s_nav.off = 2U;
+    const int corners = st_rand_range_(1, 3);
+    for (int i = 0; i < corners; ++i)
+    {
+        st_add_corner_();
+    }
+    const int walls = st_rand_range_(2, 4);
+    for (int i = 0; i < walls; ++i)
+    {
+        st_add_wall_();
+    }
+    for (int i = 0; i < 12; ++i)
+    {
+        st_add_box_();
+    }
 }
-
-/* ---- Navigation ------------------------------------------------------- */
 
 static bool st_box_free_(int cx, int cy, int r)
 {
@@ -527,6 +539,8 @@ static inline int st_node_px_y_(int i)
 {
     return (int)s_nav.off + (i / (int)s_nav.nx) * (int)s_nav.sp;
 }
+
+/* ---- Navigation ------------------------------------------------------- */
 
 static void st_build_nav_(void)
 {
@@ -702,16 +716,13 @@ static void st_set_radius_(int r)
     }
 }
 
-/* Is (x1,y1) in sight of (x0,y0)? A wall target counts as seen when the
- * line reaches the wall block it is in. */
-static bool st_los_(int x0, int y0, int x1, int y1, bool to_wall)
+/* Is (x1,y1) in sight of (x0,y0)? World pixels. */
+static bool st_los_(int x0, int y0, int x1, int y1)
 {
     const int dx = abs(x1 - x0);
     const int dy = -abs(y1 - y0);
     const int sx = (x0 < x1) ? 1 : -1;
     const int sy = (y0 < y1) ? 1 : -1;
-    const int tbx = x1 >> 1;
-    const int tby = y1 >> 1;
     int err = dx + dy;
     while ((x0 != x1) || (y0 != y1))
     {
@@ -728,10 +739,15 @@ static bool st_los_(int x0, int y0, int x1, int y1, bool to_wall)
         }
         if (st_wall_px_(x0, y0))
         {
-            return to_wall && ((x0 >> 1) == tbx) && ((y0 >> 1) == tby);
+            return false;
         }
     }
     return true;
+}
+
+static inline int st_round_(float v)
+{
+    return (int)floorf(v + 0.5f);
 }
 
 /* Can a light at (lx,ly) see the point (x,y) brightly enough? */
@@ -745,7 +761,7 @@ static bool st_lit_point_(float lx, float ly, float x, float y)
     {
         return false;
     }
-    return st_los_((int)floorf(lx + 0.5f), (int)floorf(ly + 0.5f), (int)floorf(x + 0.5f), (int)floorf(y + 0.5f), false);
+    return st_los_(st_round_(lx), st_round_(ly), st_round_(x), st_round_(y));
 }
 
 /* ---- Drawing ---------------------------------------------------------- */
@@ -760,17 +776,34 @@ static inline void st_px_off_(uint8_t *buf, int x, int y)
     buf[((unsigned)y >> 3) * ARDUBOY_WIDTH + (unsigned)x] &= (uint8_t)~(1U << (y & 7));
 }
 
+/* Keeps the ball in the middle of the screen, except at the world's edge. */
+static void st_update_cam_(void)
+{
+    int cx = st_round_(s_ball.x) - (ST_SW / 2);
+    int cy = st_round_(s_ball.y) - (ST_SH / 2);
+    if (cx < 0) cx = 0;
+    if (cy < 0) cy = 0;
+    if (cx > ST_WW - ST_SW) cx = ST_WW - ST_SW;
+    if (cy > ST_WH - ST_SH) cy = ST_WH - ST_SH;
+    s_cam_x = cx;
+    s_cam_y = cy;
+}
+
 static void st_draw_ball_(uint8_t *buf, float fx, float fy, const uint8_t *mask)
 {
-    const int cx = (int)floorf(fx + 0.5f);
-    const int cy = (int)floorf(fy + 0.5f);
+    const int wx = st_round_(fx);
+    const int wy = st_round_(fy);
+    const int cx = wx - s_cam_x;
+    const int cy = wy - s_cam_y;
     /* Dark halo so the ball stands out on lit floor. */
-    for (int y = cy - 3; y <= cy + 3; ++y)
+    for (int dy = -3; dy <= 3; ++dy)
     {
-        for (int x = cx - 3; x <= cx + 3; ++x)
+        for (int dx = -3; dx <= 3; ++dx)
         {
-            const bool corner = ((x == cx - 3) || (x == cx + 3)) && ((y == cy - 3) || (y == cy + 3));
-            if (!corner && (x >= 0) && (y >= 0) && (x < ST_PLAY_W) && (y < ST_H) && !st_wall_px_(x, y))
+            const int x = cx + dx;
+            const int y = cy + dy;
+            const bool corner = ((dx == -3) || (dx == 3)) && ((dy == -3) || (dy == 3));
+            if (!corner && (x >= 0) && (y >= 0) && (x < ST_SW) && (y < ST_SH) && !st_wall_px_(wx + dx, wy + dy))
             {
                 st_px_off_(buf, x, y);
             }
@@ -782,7 +815,7 @@ static void st_draw_ball_(uint8_t *buf, float fx, float fy, const uint8_t *mask)
         {
             const int x = cx - 2 + c;
             const int y = cy - 2 + r;
-            if (((mask[r] >> (4 - c)) & 1U) && (x >= 0) && (y >= 0) && (x < ST_PLAY_W) && (y < ST_H))
+            if (((mask[r] >> (4 - c)) & 1U) && (x >= 0) && (y >= 0) && (x < ST_SW) && (y < ST_SH))
             {
                 st_px_on_(buf, x, y);
             }
@@ -790,89 +823,75 @@ static void st_draw_ball_(uint8_t *buf, float fx, float fy, const uint8_t *mask)
     }
 }
 
+/* Draws the visible part of the world lit from (lxf, lyf), world pixels.
+ * Every pattern is keyed to screen pixels, not world pixels: see the top. */
 static void st_render_world_(uint8_t *buf, float lxf, float lyf)
 {
-    const bool arena = (s_map == ST_MAP_ARENA);
-    const bool know_all = (s_mode == ST_MODE_HIDE);
+    const int lwx = st_round_(lxf);
+    const int lwy = st_round_(lyf);
+    const int lx = lwx - s_cam_x;
+    const int ly = lwy - s_cam_y;
 
     memset(buf, 0, (ARDUBOY_WIDTH * ARDUBOY_HEIGHT) / 8);
 
-    /* Base layer: walls you know about, and the faint arena floor. */
-    for (int y = 0; y < ST_MAP_H; ++y)
+    /* Walls and the faint floor. A wall pixel next to floor is its outline
+     * (with the outside corners cut, so every box looks rounded); the inside
+     * is hatched, densely within the light and sparsely outside it. */
+    for (int sy = 0; sy < ST_SH; ++sy)
     {
-        for (int x = 0; x < ST_PLAY_W; ++x)
+        const int wy = sy + s_cam_y;
+        for (int sx = 0; sx < ST_SW; ++sx)
         {
-            if (st_wall_px_(x, y))
+            const int wx = sx + s_cam_x;
+            if (!st_wall_px_(wx, wy))
             {
-                if (arena)
+                if (s_bayer[sy & 3][sx & 3] == 0U)
                 {
-                    st_px_on_(buf, x, y);
+                    st_px_on_(buf, sx, sy);
                 }
-                else if ((know_all || (((s_seen[y >> 1] >> (x >> 1)) & 1ULL) != 0ULL)) && (((x + y) & 1) == 0))
+                continue;
+            }
+            const bool u = st_wall_px_(wx, wy - 1);
+            const bool d = st_wall_px_(wx, wy + 1);
+            const bool l = st_wall_px_(wx - 1, wy);
+            const bool r = st_wall_px_(wx + 1, wy);
+            if (u && d && l && r)
+            {
+                const int dx = sx - lx;
+                const int dy = sy - ly;
+                const bool near = (dx * dx + dy * dy) <= s_r2;
+                if (near ? (((sx + sy) & 1) == 0) : (s_bayer[sy & 3][sx & 3] < 3U))
                 {
-                    st_px_on_(buf, x, y);
+                    st_px_on_(buf, sx, sy);
                 }
             }
-            else if (arena && (s_bayer[y & 3][x & 3] == 0U))
+            else if (!((!u || !d) && (!l || !r)))
             {
-                st_px_on_(buf, x, y);
+                st_px_on_(buf, sx, sy);
             }
         }
-    }
-
-    /* Round the corners of the arena blocks and frame. */
-    if (arena)
-    {
-        for (uint8_t i = 0U; i < s_rect_n; ++i)
-        {
-            const int x0 = (int)s_rects[i].bx * 2;
-            const int y0 = (int)s_rects[i].by * 2;
-            const int x1 = x0 + (int)s_rects[i].bw * 2 - 1;
-            const int y1 = y0 + (int)s_rects[i].bh * 2 - 1;
-            st_px_off_(buf, x0, y0);
-            st_px_off_(buf, x1, y0);
-            st_px_off_(buf, x0, y1);
-            st_px_off_(buf, x1, y1);
-        }
-        st_px_off_(buf, 0, 0);
-        st_px_off_(buf, ST_PLAY_W - 1, 0);
-        st_px_off_(buf, 0, ST_MAP_H - 1);
-        st_px_off_(buf, ST_PLAY_W - 1, ST_MAP_H - 1);
     }
 
     /* The light. */
-    const int lx = (int)floorf(lxf + 0.5f);
-    const int ly = (int)floorf(lyf + 0.5f);
     const int y_lo = (ly - s_r < 0) ? 0 : (ly - s_r);
-    const int y_hi = (ly + s_r > ST_MAP_H - 1) ? (ST_MAP_H - 1) : (ly + s_r);
+    const int y_hi = (ly + s_r > ST_SH - 1) ? (ST_SH - 1) : (ly + s_r);
     const int x_lo = (lx - s_r < 0) ? 0 : (lx - s_r);
-    const int x_hi = (lx + s_r > ST_PLAY_W - 1) ? (ST_PLAY_W - 1) : (lx + s_r);
-    for (int y = y_lo; y <= y_hi; ++y)
+    const int x_hi = (lx + s_r > ST_SW - 1) ? (ST_SW - 1) : (lx + s_r);
+    for (int sy = y_lo; sy <= y_hi; ++sy)
     {
-        const int dy2 = (y - ly) * (y - ly);
-        for (int x = x_lo; x <= x_hi; ++x)
+        const int dy2 = (sy - ly) * (sy - ly);
+        for (int sx = x_lo; sx <= x_hi; ++sx)
         {
-            const int d2 = (x - lx) * (x - lx) + dy2;
-            if (d2 > s_r2)
+            const int d2 = (sx - lx) * (sx - lx) + dy2;
+            if ((d2 > s_r2) || (s_lvl[d2] <= s_bayer[sy & 3][sx & 3]))
             {
                 continue;
             }
-            if (st_wall_px_(x, y))
+            const int wx = sx + s_cam_x;
+            const int wy = sy + s_cam_y;
+            if (!st_wall_px_(wx, wy) && st_los_(lwx, lwy, wx, wy))
             {
-                if (!arena && st_los_(lx, ly, x, y, true))
-                {
-                    st_px_on_(buf, x, y);
-                    s_seen[y >> 1] |= (1ULL << (x >> 1));
-                }
-                continue;
-            }
-            if (s_lvl[d2] <= s_bayer[y & 3][x & 3])
-            {
-                continue;
-            }
-            if (st_los_(lx, ly, x, y, false))
-            {
-                st_px_on_(buf, x, y);
+                st_px_on_(buf, sx, sy);
             }
         }
     }
@@ -881,21 +900,19 @@ static void st_render_world_(uint8_t *buf, float lxf, float lyf)
 static void st_draw_hud_(uint32_t now, uint32_t fps)
 {
     char line[16];
-    poom_arduboy_fill_rect(ST_PLAY_W, 0, ARDUBOY_WIDTH - ST_PLAY_W, ST_H, BLACK);
-    poom_arduboy_draw_tiny_text(ST_HUD_X, 1, (s_mode == ST_MODE_FIND) ? "FND" : "HID", WHITE);
-    poom_arduboy_draw_tiny_text(ST_HUD_X, 8, (s_map == ST_MAP_MAZE) ? "MAZ" : "ARN", WHITE);
-    poom_arduboy_draw_fast_hline(ST_HUD_X, 15, 11, WHITE);
 
     if (s_mode == ST_MODE_FIND)
     {
         const uint32_t secs = (now - s_round_ms) / 1000U;
         (void)snprintf(line, sizeof(line), "%03lu", (unsigned long)((secs > 999U) ? 999U : secs));
-        poom_arduboy_draw_tiny_text(ST_HUD_X, 19, line, WHITE);
+        poom_arduboy_fill_rect(0, 0, 13, 7, BLACK);
+        poom_arduboy_draw_tiny_text(1, 1, line, WHITE);
         if (s_npc.seen && (((now / 200U) & 1U) == 0U))
         {
             /* Exclamation mark: you can see it. */
-            poom_arduboy_fill_rect(ST_HUD_X + 4, 30, 3, 8, WHITE);
-            poom_arduboy_fill_rect(ST_HUD_X + 4, 40, 3, 3, WHITE);
+            poom_arduboy_fill_rect(13, 0, 5, 7, BLACK);
+            poom_arduboy_fill_rect(14, 1, 2, 3, WHITE);
+            poom_arduboy_fill_rect(14, 5, 2, 1, WHITE);
         }
     }
     else
@@ -911,19 +928,35 @@ static void st_draw_hud_(uint32_t now, uint32_t fps)
             const uint32_t left = (played >= ST_HIDE_SURVIVE_MS) ? 0U : ((ST_HIDE_SURVIVE_MS - played + 999U) / 1000U);
             (void)snprintf(line, sizeof(line), "%03lu", (unsigned long)left);
         }
-        poom_arduboy_draw_tiny_text(ST_HUD_X, 19, line, WHITE);
+        poom_arduboy_fill_rect(0, 0, 13, 7, BLACK);
+        poom_arduboy_draw_tiny_text(1, 1, line, WHITE);
+
         /* Spotted meter: fills while the seeker's light is on you. */
-        poom_arduboy_draw_rect(ST_HUD_X + 3, 28, 5, 22, WHITE);
-        int fill = (int)(20.0f * s_npc.spot_ms / ST_SPOT_LIMIT_MS);
-        if (fill > 20) fill = 20;
+        poom_arduboy_fill_rect(ST_SW - 27, 0, 27, 6, BLACK);
+        poom_arduboy_draw_rect(ST_SW - 26, 0, 26, 5, WHITE);
+        int fill = (int)(24.0f * s_npc.spot_ms / ST_SPOT_LIMIT_MS);
+        if (fill > 24) fill = 24;
         if (fill > 0)
         {
-            poom_arduboy_fill_rect(ST_HUD_X + 4, 49 - fill, 3, fill, WHITE);
+            poom_arduboy_fill_rect(ST_SW - 25, 1, fill, 3, WHITE);
+        }
+
+        /* Where the seeker is when it is off the screen. */
+        int nx = st_round_(s_npc.x) - s_cam_x;
+        int ny = st_round_(s_npc.y) - s_cam_y;
+        if ((nx < 0) || (ny < 0) || (nx >= ST_SW) || (ny >= ST_SH))
+        {
+            if (nx < 1) nx = 1;
+            if (ny < 8) ny = 8;
+            if (nx > ST_SW - 2) nx = ST_SW - 2;
+            if (ny > ST_SH - 2) ny = ST_SH - 2;
+            poom_arduboy_fill_rect((int16_t)(nx - 1), (int16_t)(ny - 1), 3, 3, (((now / 250U) & 1U) == 0U) ? WHITE : BLACK);
         }
     }
 
     (void)snprintf(line, sizeof(line), "%lu", (unsigned long)((fps > 99U) ? 99U : fps));
-    poom_arduboy_draw_tiny_text(ST_HUD_X, 58, line, WHITE);
+    poom_arduboy_fill_rect(ST_SW - 9, ST_SH - 7, 9, 7, BLACK);
+    poom_arduboy_draw_tiny_text(ST_SW - 8, ST_SH - 6, line, WHITE);
 }
 
 static void st_draw_play_(uint32_t now, uint32_t fps)
@@ -933,21 +966,14 @@ static void st_draw_play_(uint32_t now, uint32_t fps)
     const float lx = find ? s_ball.x : s_npc.x;
     const float ly = find ? s_ball.y : s_npc.y;
 
+    st_update_cam_();
     st_render_world_(buf, lx, ly);
 
-    if (find)
-    {
-        if (s_npc.seen)
-        {
-            st_draw_ball_(buf, s_npc.x, s_npc.y, s_ball_ring);
-        }
-        st_draw_ball_(buf, s_ball.x, s_ball.y, s_ball_solid);
-    }
-    else
+    if (!find || s_npc.seen)
     {
         st_draw_ball_(buf, s_npc.x, s_npc.y, s_ball_ring);
-        st_draw_ball_(buf, s_ball.x, s_ball.y, s_ball_solid);
     }
+    st_draw_ball_(buf, s_ball.x, s_ball.y, s_ball_solid);
     st_draw_hud_(now, fps);
 }
 
@@ -955,8 +981,8 @@ static void st_draw_end_(uint32_t now, uint32_t fps)
 {
     char line[22];
     st_draw_play_(now, fps);
-    poom_arduboy_fill_rect(8, 16, 96, 32, BLACK);
-    poom_arduboy_draw_rect(9, 17, 94, 30, WHITE);
+    poom_arduboy_fill_rect(14, 16, 100, 32, BLACK);
+    poom_arduboy_draw_rect(15, 17, 98, 30, WHITE);
     poom_arduboy_set_text_size(1);
     if (s_end == ST_END_TAGGED)
     {
@@ -971,9 +997,9 @@ static void st_draw_end_(uint32_t now, uint32_t fps)
         (void)snprintf(line, sizeof(line), "CAUGHT AT %lus", (unsigned long)(s_end_time_ms / 1000U));
     }
     const int w = (int)strlen(line) * 6;
-    poom_arduboy_set_cursor((int16_t)((ST_PLAY_W - w) / 2), 22);
+    poom_arduboy_set_cursor((int16_t)((ST_SW - w) / 2), 22);
     (void)poom_arduboy_print(line);
-    poom_arduboy_set_cursor(14, 35);
+    poom_arduboy_set_cursor(22, 35);
     (void)poom_arduboy_print("A:AGAIN B:MENU");
 }
 
@@ -986,21 +1012,16 @@ static void st_draw_menu_(uint8_t row)
     (void)poom_arduboy_print("SHADOW TAG");
     poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 10, INVERT);
 
-    const char *labels[3] = {"GAME", "MAP", "TILT"};
-    for (uint8_t i = 0U; i < 3U; ++i)
+    for (uint8_t i = 0U; i < ST_MENU_ROWS; ++i)
     {
-        const int16_t y = (int16_t)(14 + i * 10);
+        const int16_t y = (int16_t)(16 + i * 12);
         if (i == 0U)
         {
-            (void)snprintf(line, sizeof(line), "%-5s%s", labels[i], s_mode_names[s_mode]);
-        }
-        else if (i == 1U)
-        {
-            (void)snprintf(line, sizeof(line), "%-5s%s", labels[i], s_map_names[s_map]);
+            (void)snprintf(line, sizeof(line), "GAME %s", s_mode_names[s_mode]);
         }
         else
         {
-            (void)snprintf(line, sizeof(line), "%-5s%u", labels[i], (unsigned)(s_tilt + 1U));
+            (void)snprintf(line, sizeof(line), "TILT %u", (unsigned)(s_tilt + 1U));
         }
         poom_arduboy_set_cursor(8, y);
         (void)poom_arduboy_print(line);
@@ -1045,8 +1066,8 @@ static void st_draw_menu_(uint8_t row)
 
 static bool st_ball_hits_(float fx, float fy)
 {
-    const int cx = (int)floorf(fx + 0.5f);
-    const int cy = (int)floorf(fy + 0.5f);
+    const int cx = st_round_(fx);
+    const int cy = st_round_(fy);
     for (int r = 0; r < 5; ++r)
     {
         for (int c = 0; c < 5; ++c)
@@ -1060,21 +1081,46 @@ static bool st_ball_hits_(float fx, float fy)
     return false;
 }
 
+/* True when every walkable node can be reached from node src. */
+static bool st_all_reachable_(int src)
+{
+    st_bfs_(src);
+    for (int i = 0; i < ST_NAV_MAX; ++i)
+    {
+        if (((s_node[i] & ST_NAV_OK) != 0U) && (s_dist[i] == 0xFFFFU))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void st_new_round_(uint32_t now)
 {
-    if (s_map == ST_MAP_MAZE)
+    int pn = ST_NO_NODE;
+    bool ok = false;
+    for (int attempt = 0; (attempt < ST_GEN_TRIES) && !ok; ++attempt)
     {
-        st_gen_maze_();
+        st_gen_world_();
+        st_build_nav_();
+        pn = st_random_node_();
+        ok = (pn >= 0) && st_all_reachable_(pn);
     }
-    else
+    if (!ok && (pn >= 0))
     {
-        st_gen_arena_();
+        /* Never seen in testing, but never leave a node the computer could
+         * be sent to but not reach. */
+        (void)st_all_reachable_(pn);
+        for (int i = 0; i < ST_NAV_MAX; ++i)
+        {
+            if (s_dist[i] == 0xFFFFU)
+            {
+                s_node[i] = 0U;
+            }
+        }
     }
-    st_clear_seen_();
-    st_build_nav_();
     st_set_radius_((s_mode == ST_MODE_FIND) ? ST_R_FIND : ST_R_HIDE);
 
-    const int pn = st_random_node_();
     memset(&s_ball, 0, sizeof(s_ball));
     s_ball.x = (float)st_node_px_x_(pn);
     s_ball.y = (float)st_node_px_y_(pn);
@@ -1090,7 +1136,25 @@ static void st_new_round_(uint32_t now)
     s_npc.state = (s_mode == ST_MODE_FIND) ? ST_NPC_STILL : ST_NPC_PATROL;
 
     s_round_ms = now;
+    st_update_cam_();
     st_recenter_();
+}
+
+/* Which way (-1 or +1) the ball can slip sideways to get round a corner it
+ * has just hit, or 0. (ax, ay) is the blocked step, (px, py) the sideways
+ * axis. A flat wall gives 0, so the ball still stops against it. */
+static int st_slip_dir_(float ax, float ay, float px, float py, float vside)
+{
+    for (int n = 1; n <= ST_NUDGE; ++n)
+    {
+        const float k = (float)n;
+        const bool neg = !st_ball_hits_(s_ball.x + ax - px * k, s_ball.y + ay - py * k);
+        const bool pos = !st_ball_hits_(s_ball.x + ax + px * k, s_ball.y + ay + py * k);
+        if (neg && !pos) return -1;
+        if (pos && !neg) return 1;
+        if (pos && neg) return (vside < 0.0f) ? -1 : 1;
+    }
+    return 0;
 }
 
 static void st_update_ball_(float dt)
@@ -1120,6 +1184,9 @@ static void st_update_ball_(float dt)
         s_ball.vy *= k;
     }
 
+    /* Each axis moves on its own in steps of at most half a pixel, so the
+     * ball slides along a wall it is pressed against. When a step is blocked
+     * only by a corner, the ball slips sideways round it. */
     const float mx = fabsf(s_ball.vx * dt);
     const float my = fabsf(s_ball.vy * dt);
     int steps = (int)ceilf(((mx > my) ? mx : my) / 0.5f);
@@ -1128,27 +1195,45 @@ static void st_update_ball_(float dt)
     const float sy = s_ball.vy * dt / (float)steps;
     for (int i = 0; i < steps; ++i)
     {
+        if (sx == 0.0f)
+        {
+            break;
+        }
         if (!st_ball_hits_(s_ball.x + sx, s_ball.y))
         {
             s_ball.x += sx;
+            continue;
         }
-        else
+        const int dir = st_slip_dir_(sx, 0.0f, 0.0f, 1.0f, s_ball.vy);
+        const float ny = s_ball.y + 0.5f * (float)dir;
+        if ((dir != 0) && !st_ball_hits_(s_ball.x, ny))
         {
-            s_ball.vx *= -0.25f;
-            break;
+            s_ball.y = ny;
+            continue;
         }
+        s_ball.vx *= -0.2f;
+        break;
     }
     for (int i = 0; i < steps; ++i)
     {
+        if (sy == 0.0f)
+        {
+            break;
+        }
         if (!st_ball_hits_(s_ball.x, s_ball.y + sy))
         {
             s_ball.y += sy;
+            continue;
         }
-        else
+        const int dir = st_slip_dir_(0.0f, sy, 1.0f, 0.0f, s_ball.vx);
+        const float nx = s_ball.x + 0.5f * (float)dir;
+        if ((dir != 0) && !st_ball_hits_(nx, s_ball.y))
         {
-            s_ball.vy *= -0.25f;
-            break;
+            s_ball.x = nx;
+            continue;
         }
+        s_ball.vy *= -0.2f;
+        break;
     }
 }
 
@@ -1440,19 +1525,15 @@ static void st_task_(void *arg)
                     const int dir = (b.button == BUTTON_RIGHT) ? 1 : -1;
                     if (b.button == BUTTON_UP)
                     {
-                        row = (uint8_t)((row + 2U) % 3U);
+                        row = (uint8_t)((row + ST_MENU_ROWS - 1U) % ST_MENU_ROWS);
                     }
                     else if (b.button == BUTTON_DOWN)
                     {
-                        row = (uint8_t)((row + 1U) % 3U);
+                        row = (uint8_t)((row + 1U) % ST_MENU_ROWS);
                     }
                     else if (row == 0U)
                     {
                         s_mode = (s_mode == ST_MODE_FIND) ? ST_MODE_HIDE : ST_MODE_FIND;
-                    }
-                    else if (row == 1U)
-                    {
-                        s_map = (s_map == ST_MAP_MAZE) ? ST_MAP_ARENA : ST_MAP_MAZE;
                     }
                     else
                     {
