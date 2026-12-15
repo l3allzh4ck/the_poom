@@ -218,6 +218,48 @@ uint8_t i2c_register_device(uint8_t dev_addr)
     return I2C_STATUS_ERROR;
 }
 
+uint8_t i2c_set_device_speed(uint8_t dev_addr, uint32_t scl_speed_hz)
+{
+    size_t i = 0U;
+    uint8_t status = I2C_STATUS_ERROR;
+
+    if ((s_i2c_bus == NULL) || (scl_speed_hz == 0U))
+    {
+        return I2C_STATUS_ERROR;
+    }
+
+    i2c_lock();
+    for (i = 0U; i < I2C_MAX_REGISTERED_DEVICES; i++)
+    {
+        if ((s_devices[i].handle != NULL) && (s_devices[i].addr == dev_addr))
+        {
+            /* The driver has no way to change a device's clock in place, so
+             * remove the device and add it again with the new clock. */
+            i2c_device_config_t dev_cfg = {
+                .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+                .device_address = dev_addr,
+                .scl_speed_hz = scl_speed_hz,
+            };
+            if (i2c_master_bus_rm_device(s_devices[i].handle) == ESP_OK)
+            {
+                s_devices[i].handle = NULL;
+                if (i2c_master_bus_add_device(s_i2c_bus, &dev_cfg, &s_devices[i].handle) == ESP_OK)
+                {
+                    status = I2C_STATUS_OK;
+                }
+                else
+                {
+                    s_devices[i].handle = NULL;
+                    I2C_PRINTF_E("speed change failed (addr=0x%02X)", dev_addr);
+                }
+            }
+            break;
+        }
+    }
+    i2c_unlock();
+    return status;
+}
+
 void i2c_start(void)
 {
     i2c_reset_staged_tx_();
