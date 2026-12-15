@@ -449,6 +449,23 @@ void td_play(const tg_t *g, uint32_t now, const td_opts_t *o)
         }
     }
 
+    /* With two POOMs, a chevron under your own climber shows which one is
+     * yours. */
+    if (o->two && (o->me >= 0) && (o->me < 2) && (g->phase != TG_PHASE_END))
+    {
+        const pose_t *m = &p[o->me];
+        int x = m->cx - 5;
+        int y = m->top + 22;
+        if (y > 58)
+        {
+            /* No room under you at the bottom of a swing: sit beside your
+             * feet, on the side away from the rope. */
+            y = 58;
+            x += (p[1 - o->me].cx < m->cx) ? 10 : -10;
+        }
+        spr_(&TA_CHEVRON, x, y);
+    }
+
     /* Distance plaque and, on HARD, the grip bars. */
     char buf[24];
     snprintf(buf, sizeof(buf), "%luM", (unsigned long)g->meters);
@@ -481,7 +498,7 @@ void td_play(const tg_t *g, uint32_t now, const td_opts_t *o)
             const char *label;
             if (o->two)
             {
-                label = (i == o->me) ? "YOU" : NULL;
+                label = NULL; /* the chevron marks your climber */
             }
             else
             {

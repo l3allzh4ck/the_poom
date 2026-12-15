@@ -214,6 +214,7 @@ HAT = ["..#..", "####.", "#####"]
 BAND = ["####.", "#####", "#.#.."]
 ARROW_L = ["..#", ".##", "###", ".##", "..#"]
 ARROW_R = [r[::-1] for r in ARROW_L]
+CHEVRON = ["..#..", ".###.", "##.##", "#...#"]
 
 
 def sprite(rows, halo):
@@ -367,6 +368,7 @@ def main():
         ("COCO", COCO, 2), ("PARROT1", PARROT1, 2), ("PARROT2", PARROT2, 2),
         ("LOOP", LOOP, 2), ("LOOP_NH", LOOP, 0), ("LEAF_A", LEAF_A, 1), ("LEAF_B", LEAF_B, 1),
         ("HAT", HAT, 0), ("BAND", BAND, 0), ("ARROW_L", ARROW_L, 1), ("ARROW_R", ARROW_R, 1),
+        ("CHEVRON", CHEVRON, 1),
     ]
     for name, rows, halo in sprites:
         w, h, ox, oy, mr, lr = sprite(rows, halo)

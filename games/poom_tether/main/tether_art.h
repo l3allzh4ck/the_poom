@@ -1274,6 +1274,9 @@ static const ta_sprite_t TA_ARROW_L = {5, 7, -1, -1, ta_arrow_l_mask, ta_arrow_l
 static const uint32_t ta_arrow_r_mask[7] = {0x1Cu, 0x1Eu, 0x1Fu, 0x1Fu, 0x1Fu, 0x1Eu, 0x1Cu};
 static const uint32_t ta_arrow_r_lit[7] = {0x0u, 0x8u, 0xCu, 0xEu, 0xCu, 0x8u, 0x0u};
 static const ta_sprite_t TA_ARROW_R = {5, 7, -1, -1, ta_arrow_r_mask, ta_arrow_r_lit};
+static const uint32_t ta_chevron_mask[6] = {0x1Cu, 0x3Eu, 0x7Fu, 0x7Fu, 0x7Fu, 0x77u};
+static const uint32_t ta_chevron_lit[6] = {0x0u, 0x8u, 0x1Cu, 0x36u, 0x22u, 0x0u};
+static const ta_sprite_t TA_CHEVRON = {7, 6, -1, -1, ta_chevron_mask, ta_chevron_lit};
 
 #define TA_LOGO_W (67)
 #define TA_LOGO_H (14)
