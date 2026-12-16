@@ -15,6 +15,15 @@
  * record layout the profiles menu used before this was factored out
  * ("wifiprof/<slot>" record blobs + a "wifi_prof_n" count), so existing saved
  * profiles load unchanged.
+ *
+ * Each profile can live in one of two places, picked by the user when saving:
+ *  - internal memory (NVS, as above): stays on the POOM but is wiped by a full
+ *    flash / erase;
+ *  - the SD card (POOM_WIFI_PROFILE_SD_FILE, a plain-text file): kept across
+ *    flashes, but anyone holding the card can read the passwords.
+ * Load merges both into one list (internal first; an SSID saved in both places
+ * shows once, from internal memory). A missing card hides the SD profiles but
+ * never deletes them: the file is only rewritten after it was read.
  */
 
 #ifndef POOM_WIFI_PROFILE_STORE_H
@@ -24,6 +33,7 @@
 extern "C" {
 #endif
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -35,11 +45,22 @@ extern "C" {
 /** @brief Password buffer capacity (63 chars + NUL). */
 #define POOM_WIFI_PROFILE_PASS_CAP  (64U)
 
+/** @brief SD card file that holds the profiles saved to the card. */
+#define POOM_WIFI_PROFILE_SD_FILE   "/sdcard/poom/wifi_profiles.txt"
+
+/** @brief Where one profile is stored. */
+typedef enum
+{
+    POOM_WIFI_PROFILE_LOC_INTERNAL = 0, /**< NVS: wiped by a full flash/erase. */
+    POOM_WIFI_PROFILE_LOC_SD = 1,       /**< SD card: kept across flashes, plain text. */
+} poom_wifi_profile_loc_t;
+
 /** @brief One saved network. */
 typedef struct
 {
     char ssid[POOM_WIFI_PROFILE_SSID_CAP];
     char pass[POOM_WIFI_PROFILE_PASS_CAP];
+    uint8_t location; /**< poom_wifi_profile_loc_t */
 } poom_wifi_profile_t;
 
 /**
@@ -54,7 +75,8 @@ void poom_wifi_profile_store_load(poom_wifi_profile_t *arr, uint16_t cap,
 
 /**
  * @brief Adds a new profile or overwrites the existing one with the same SSID,
- *        then persists the whole set.
+ *        then persists the whole set. A new profile is saved to internal
+ *        memory; an existing one keeps its current location.
  *
  * @param[in,out] arr   Caller's profile array.
  * @param[in,out] count Current profile count; incremented on a new add.
@@ -67,6 +89,34 @@ esp_err_t poom_wifi_profile_store_add_or_update(poom_wifi_profile_t *arr,
                                                 uint16_t *count, uint16_t cap,
                                                 const char *ssid,
                                                 const char *pass);
+
+/**
+ * @brief Like poom_wifi_profile_store_add_or_update(), but also sets where the
+ *        profile is stored (poom_wifi_profile_loc_t).
+ *
+ * @return As above. ESP_ERR_INVALID_STATE when an SD write failed: the
+ *         affected profiles were kept in internal memory instead, so nothing
+ *         is lost.
+ */
+esp_err_t poom_wifi_profile_store_add_or_update_at(poom_wifi_profile_t *arr,
+                                                   uint16_t *count, uint16_t cap,
+                                                   const char *ssid,
+                                                   const char *pass,
+                                                   uint8_t location);
+
+/**
+ * @brief Moves the profile at @p slot to internal memory or the SD card and
+ *        persists. Same return values as poom_wifi_profile_store_add_or_update_at().
+ */
+esp_err_t poom_wifi_profile_store_set_location(poom_wifi_profile_t *arr,
+                                               uint16_t *count, uint16_t cap,
+                                               uint16_t slot, uint8_t location);
+
+/**
+ * @brief Returns true when an SD card can be mounted right now (checked before
+ *        offering to save a profile to the card).
+ */
+bool poom_wifi_profile_store_sd_ready(void);
 
 /**
  * @brief Deletes the profile at @p slot (shifting the rest down) and persists.
