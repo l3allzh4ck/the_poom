@@ -170,6 +170,7 @@ typedef enum
     MENU_NFC_STATE_AMIIBO_SLOT,
     MENU_NFC_STATE_AMIIBO_SENDING,
     MENU_NFC_STATE_CHAM_MENU,
+    MENU_NFC_STATE_CHAM_SLOT_LOAD,
     MENU_NFC_STATE_CHAM_SLOT,
     MENU_NFC_STATE_CHAM_READING,
     MENU_NFC_STATE_CHAM_SCANNING,
@@ -366,6 +367,7 @@ static uint8_t s_cham_slot = CHAMELEON_LINK_SLOT_COUNT - 1U;
 static bool s_cham_link_used = false;
 /* CHAMELEON app submenu: 0 = read a slot, 1 = remote scan. */
 static uint8_t s_cham_menu_sel = 0U;
+static chameleon_slot_info_t s_cham_slots[CHAMELEON_LINK_SLOT_COUNT];
 
 /* Amiibo UI memory exists only while this submenu is open. */
 EXT_RAM_BSS_ATTR static menu_nfc_amiibo_ctx_t* s_amiibo = NULL;
@@ -2380,8 +2382,17 @@ static void menu_nfc_amiibo_send_to_chameleon_(void)
 
     (void)snprintf(abs_path, sizeof(abs_path), "%s%s", SD_CARD_PATH, s_amiibo->send_path);
     s_cham_link_used = true;
-    result = chameleon_link_send_amiibo(abs_path, s_cham_slot, s_amiibo->name,
-                                        menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
+    if(s_amiibo->tags_mode)
+    {
+        /* A saved NFC tag (any NTAG size), not an Amiibo. */
+        result = chameleon_link_send_tag(abs_path, s_cham_slot, s_amiibo->name,
+                                         menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
+    }
+    else
+    {
+        result = chameleon_link_send_amiibo(abs_path, s_cham_slot, s_amiibo->name,
+                                            menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
+    }
     s_menu_nfc_scan_cancel_requested = false;
 
     if(result == CHAMELEON_LINK_CANCELLED)
@@ -2444,6 +2455,7 @@ static void menu_nfc_cham_scan_progress_(const char* line, uint8_t step, uint8_t
 static bool menu_nfc_cham_in_ui_(void)
 {
     return (s_state == MENU_NFC_STATE_CHAM_MENU) ||
+           (s_state == MENU_NFC_STATE_CHAM_SLOT_LOAD) ||
            (s_state == MENU_NFC_STATE_CHAM_SLOT) ||
            (s_state == MENU_NFC_STATE_CHAM_READING) ||
            (s_state == MENU_NFC_STATE_CHAM_SCANNING);
@@ -2508,13 +2520,51 @@ static void menu_nfc_cham_remote_scan_run_(void)
     menu_nfc_set_info_return_(line1, line2, MENU_NFC_STATE_CHAM_MENU);
 }
 
+/** Runs in the UI task: connects and reads all 8 slots for the slot list. */
+static void menu_nfc_cham_load_slots_run_(void)
+{
+    const char* line1 = NULL;
+    const char* line2 = NULL;
+    chameleon_link_result_t result;
+
+    poom_nfc_emulator_stop();
+    s_cham_link_used = true;
+    result = chameleon_link_read_slots(s_cham_slots, menu_nfc_cham_read_progress_,
+                                       menu_nfc_cham_cancel_, NULL);
+    s_menu_nfc_scan_cancel_requested = false;
+
+    if(result == CHAMELEON_LINK_CANCELLED)
+    {
+        s_state = MENU_NFC_STATE_CHAM_MENU;
+        menu_nfc_request_redraw_();
+        return;
+    }
+    if(result == CHAMELEON_LINK_OK)
+    {
+        s_cham_slot = 0U;
+        for(uint8_t i = 0U; i < CHAMELEON_LINK_SLOT_COUNT; i++)
+        {
+            if(s_cham_slots[i].active)
+            {
+                s_cham_slot = i;
+                break;
+            }
+        }
+        s_state = MENU_NFC_STATE_CHAM_SLOT;
+        menu_nfc_request_redraw_();
+        return;
+    }
+    chameleon_link_result_text(result, &line1, &line2);
+    menu_nfc_set_info_return_(line1, line2, MENU_NFC_STATE_CHAM_MENU);
+}
+
 static void menu_nfc_draw_cham_menu_(void)
 {
-    static const char* const labels[2] = {"READ SLOT", "REMOTE SCAN"};
-    const uint8_t sel = (s_cham_menu_sel < 2U) ? s_cham_menu_sel : 0U;
+    static const char* const labels[3] = {"READ SLOT", "SEND A TAG", "REMOTE SCAN"};
+    const uint8_t sel = (s_cham_menu_sel < 3U) ? s_cham_menu_sel : 0U;
 
     menu_nfc_draw_frame_("CHAMELEON");
-    for(uint8_t i = 0U; i < 2U; i++)
+    for(uint8_t i = 0U; i < 3U; i++)
     {
         const int16_t y = (int16_t)(LIST_Y0 + i * ROW_STEP);
         poom_arduboy_set_cursor(4, y);
@@ -2533,18 +2583,33 @@ static void menu_nfc_draw_cham_menu_(void)
 
 static void menu_nfc_draw_cham_slot_(void)
 {
-    char slot_line[12];
+    char row[22];
+    char label[CHAMELEON_SLOT_NICK_MAX + 1];
+    uint8_t first = 0U;
 
     menu_nfc_draw_frame_("READ SLOT");
-    poom_arduboy_set_cursor(4, 16);
-    (void)poom_arduboy_print(F("Read Chameleon"));
-    poom_arduboy_set_cursor(4, 30);
-    (void)poom_arduboy_print(F("Slot:"));
-    (void)snprintf(slot_line, sizeof(slot_line), "< %u >", (unsigned)(s_cham_slot + 1U));
-    poom_arduboy_set_cursor(40, 30);
-    (void)poom_arduboy_print(slot_line);
-    poom_arduboy_set_cursor(4, 42);
-    (void)poom_arduboy_print(F("Saves to NFC tags"));
+    if(s_cham_slot >= 4U)
+    {
+        first = (uint8_t)(s_cham_slot - 3U);
+    }
+    if(first > (CHAMELEON_LINK_SLOT_COUNT - 4U))
+    {
+        first = (uint8_t)(CHAMELEON_LINK_SLOT_COUNT - 4U);
+    }
+    for(uint8_t r = 0U; r < 4U; r++)
+    {
+        const uint8_t i = (uint8_t)(first + r);
+        const int16_t y = (int16_t)(LIST_Y0 + r * ROW_STEP);
+        chameleon_link_slot_label(&s_cham_slots[i], label, sizeof(label));
+        (void)snprintf(row, sizeof(row), "%u%c%.15s", (unsigned)(i + 1U),
+                       s_cham_slots[i].active ? '*' : ' ', label);
+        poom_arduboy_set_cursor(4, y);
+        (void)poom_arduboy_print(row);
+        if(i == s_cham_slot)
+        {
+            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
+        }
+    }
     poom_arduboy_set_cursor(0, 56);
     (void)poom_arduboy_print(F("A:READ"));
     poom_arduboy_set_cursor(72, 56);
@@ -7169,6 +7234,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
        s_state == MENU_NFC_STATE_AMIIBO_SCANNING ||
        s_state == MENU_NFC_STATE_AMIIBO_SYNCING ||
        s_state == MENU_NFC_STATE_AMIIBO_SENDING ||
+       s_state == MENU_NFC_STATE_CHAM_SLOT_LOAD ||
        s_state == MENU_NFC_STATE_CHAM_READING ||
        s_state == MENU_NFC_STATE_CHAM_SCANNING)
     {
@@ -7517,7 +7583,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             s_cham_menu_sel--;
         }
-        else if((ev.button == BTN_DOWN) && (s_cham_menu_sel + 1U < 2U))
+        else if((ev.button == BTN_DOWN) && (s_cham_menu_sel + 1U < 3U))
         {
             s_cham_menu_sel++;
         }
@@ -7526,7 +7592,24 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             s_menu_nfc_scan_cancel_requested = false;
             if(s_cham_menu_sel == 0U)
             {
-                s_state = MENU_NFC_STATE_CHAM_SLOT;
+                s_state = MENU_NFC_STATE_CHAM_SLOT_LOAD;
+            }
+            else if(s_cham_menu_sel == 1U)
+            {
+                /* Send a saved NFC tag: browse /nfc in send mode, like USE > SEND. */
+                if(menu_nfc_amiibo_ctx_acquire_())
+                {
+                    s_amiibo->tags_mode = true;
+                    s_amiibo->send_mode = true;
+                    (void)snprintf(s_amiibo->dir, sizeof(s_amiibo->dir), "%s", MENU_NFC_TAGS_DIR);
+                    menu_nfc_fav_load_();
+                    menu_nfc_amiibo_load_files_(NULL);
+                    s_state = MENU_NFC_STATE_AMIIBO_LIST;
+                }
+                else
+                {
+                    menu_nfc_set_info_return_("Out of memory", "", MENU_NFC_STATE_CHAM_MENU);
+                }
             }
             else
             {
@@ -7539,19 +7622,31 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
     if(s_state == MENU_NFC_STATE_CHAM_SLOT)
     {
-        if((ev.button == BTN_UP) || (ev.button == BTN_RIGHT))
+        if((ev.button == BTN_UP) && (s_cham_slot > 0U))
         {
-            s_cham_slot = (uint8_t)((s_cham_slot + 1U) % CHAMELEON_LINK_SLOT_COUNT);
+            s_cham_slot--;
         }
-        else if((ev.button == BTN_DOWN) || (ev.button == BTN_LEFT))
+        else if((ev.button == BTN_DOWN) && (s_cham_slot + 1U < CHAMELEON_LINK_SLOT_COUNT))
         {
-            s_cham_slot = (uint8_t)((s_cham_slot + CHAMELEON_LINK_SLOT_COUNT - 1U) %
-                                    CHAMELEON_LINK_SLOT_COUNT);
+            s_cham_slot++;
         }
         else if(ev.button == BTN_A)
         {
-            s_menu_nfc_scan_cancel_requested = false;
-            s_state = MENU_NFC_STATE_CHAM_READING;
+            if(s_cham_slots[s_cham_slot].kind == CHAMELEON_SLOT_NTAG)
+            {
+                s_menu_nfc_scan_cancel_requested = false;
+                s_state = MENU_NFC_STATE_CHAM_READING;
+            }
+            else if(s_cham_slots[s_cham_slot].kind == CHAMELEON_SLOT_EMPTY)
+            {
+                menu_nfc_set_info_return_("Slot is empty", "Nothing to read",
+                                          MENU_NFC_STATE_CHAM_SLOT);
+            }
+            else
+            {
+                menu_nfc_set_info_return_("Can't read this", "NTAG/UL only",
+                                          MENU_NFC_STATE_CHAM_SLOT);
+            }
         }
         menu_nfc_request_redraw_();
         return;
@@ -8024,6 +8119,11 @@ static void menu_nfc_ui_task_(void *arg)
             menu_nfc_amiibo_send_to_chameleon_();
         }
 
+        if(s_state == MENU_NFC_STATE_CHAM_SLOT_LOAD)
+        {
+            menu_nfc_cham_load_slots_run_();
+        }
+
         if(s_state == MENU_NFC_STATE_CHAM_READING)
         {
             menu_nfc_cham_read_slot_run_();
@@ -8131,6 +8231,7 @@ static void menu_nfc_ui_task_(void *arg)
                 case MENU_NFC_STATE_AMIIBO_SLOT:          menu_nfc_draw_amiibo_slot_(); break;
                 case MENU_NFC_STATE_AMIIBO_SENDING:       menu_nfc_draw_busy_progress_("TO CHAMELEON", "Starting", 0U, 4U); break;
                 case MENU_NFC_STATE_CHAM_MENU:            menu_nfc_draw_cham_menu_(); break;
+                case MENU_NFC_STATE_CHAM_SLOT_LOAD:       menu_nfc_draw_busy_progress_("READ SLOT", "Reading slots", 0U, 2U); break;
                 case MENU_NFC_STATE_CHAM_SLOT:            menu_nfc_draw_cham_slot_(); break;
                 case MENU_NFC_STATE_CHAM_READING:         menu_nfc_draw_busy_progress_("READ SLOT", "Starting", 0U, 3U); break;
                 case MENU_NFC_STATE_CHAM_SCANNING:        menu_nfc_draw_busy_progress_("REMOTE SCAN", "Starting", 0U, 3U); break;

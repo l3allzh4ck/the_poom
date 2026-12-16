@@ -28,6 +28,9 @@ extern "C" {
 
 #define CHAMELEON_LINK_SLOT_COUNT (8U)
 
+/** Most nickname bytes kept for display (the Chameleon allows longer). */
+#define CHAMELEON_SLOT_NICK_MAX (32U)
+
 typedef enum
 {
     CHAMELEON_LINK_OK = 0,
@@ -57,6 +60,20 @@ typedef enum
     CHAMELEON_SLOT_LF,         /**< 125 kHz EM410x / HID (not saved yet) */
     CHAMELEON_SLOT_OTHER,      /**< Some other tag type (not saved yet) */
 } chameleon_slot_kind_t;
+
+/**
+ * @brief What one Chameleon slot holds, for the slot list.
+ */
+typedef struct
+{
+    chameleon_slot_kind_t kind;   /**< Readability class (HF preferred, else LF) */
+    uint16_t hf_type;             /**< HF tag type, 0 if none */
+    uint16_t lf_type;             /**< LF tag type, 0 if none */
+    bool hf_enabled;
+    bool lf_enabled;
+    bool active;                  /**< True for the Chameleon's active slot */
+    char nick[CHAMELEON_SLOT_NICK_MAX + 1]; /**< Printable name, "" if none */
+} chameleon_slot_info_t;
 
 /**
  * @brief Progress callback: a short line for the screen plus step/total.
@@ -91,6 +108,28 @@ chameleon_link_result_t chameleon_link_send_amiibo(const char *abs_path,
                                                    void *ctx);
 
 /**
+ * @brief Sends a saved NFC tag (NTAG213/215/216) to a Chameleon slot.
+ *
+ * Like chameleon_link_send_amiibo(), but reads a POOM-saved `.nfc` tag of any
+ * NTAG size, sizes the slot to match and writes every page. Returns
+ * CHAMELEON_LINK_ERR_UNSUPPORTED for a saved file this build can't send yet
+ * (MIFARE Classic, 125 kHz, or an Ultralight variant it can't size).
+ *
+ * @param abs_path Full path of a POOM-saved `.nfc` tag file.
+ * @param slot     Chameleon slot, 0 to 7.
+ * @param nick     Slot nickname (up to 32 bytes used), may be NULL.
+ * @param progress Optional progress callback.
+ * @param cancel   Optional cancel poll.
+ * @param ctx      Passed to both callbacks.
+ */
+chameleon_link_result_t chameleon_link_send_tag(const char *abs_path,
+                                                uint8_t slot,
+                                                const char *nick,
+                                                chameleon_link_progress_cb_t progress,
+                                                chameleon_link_cancel_cb_t cancel,
+                                                void *ctx);
+
+/**
  * @brief Reads the kind of tag in each of the 8 Chameleon slots.
  *
  * Connects if needed. Fills @p kinds[0..7] so the slot picker can show which
@@ -105,6 +144,34 @@ chameleon_link_result_t chameleon_link_read_slot_kinds(chameleon_slot_kind_t *ki
                                                        chameleon_link_progress_cb_t progress,
                                                        chameleon_link_cancel_cb_t cancel,
                                                        void *ctx);
+
+/**
+ * @brief Reads a full overview of all 8 slots: type, enabled flags and nickname.
+ *
+ * Connects if needed, then fills @p slots[0..7] so the slot list can show what
+ * each slot holds (its tag type or saved nickname) and which one is active.
+ *
+ * @param slots    Array of CHAMELEON_LINK_SLOT_COUNT entries, filled in.
+ * @param progress Optional progress callback.
+ * @param cancel   Optional cancel poll.
+ * @param ctx      Passed to both callbacks.
+ */
+chameleon_link_result_t chameleon_link_read_slots(chameleon_slot_info_t *slots,
+                                                  chameleon_link_progress_cb_t progress,
+                                                  chameleon_link_cancel_cb_t cancel,
+                                                  void *ctx);
+
+/**
+ * @brief Builds one short screen line describing a slot.
+ *
+ * Writes the nickname if the slot has one, otherwise the tag type (e.g.
+ * "NTAG215", "MIFARE 1K", "EM410x"), otherwise "empty".
+ *
+ * @param slot    One slot filled by chameleon_link_read_slots(), may be NULL.
+ * @param out     Destination buffer.
+ * @param out_len Size of @p out.
+ */
+void chameleon_link_slot_label(const chameleon_slot_info_t *slot, char *out, size_t out_len);
 
 /**
  * @brief Reads one Chameleon slot back and saves it to the SD card.

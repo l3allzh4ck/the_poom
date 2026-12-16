@@ -54,6 +54,9 @@
 #define CHAM_CMD_MF0_GET_SIGNATURE      (4025U)
 #define CHAM_CMD_MF0_SET_SIGNATURE      (4026U)
 #define CHAM_CMD_MF0_GET_PAGE_COUNT     (4030U)
+#define CHAM_CMD_GET_SLOT_TAG_NICK      (1008U)
+#define CHAM_CMD_GET_ACTIVE_SLOT        (1018U)
+#define CHAM_CMD_GET_ENABLED_SLOTS      (1023U)
 
 /* Chameleon tag_specific_type_t values (tag_base_type.h). */
 #define CHAM_TT_NONE                    (0U)
@@ -85,10 +88,21 @@
 #define CHAM_STATUS_NOT_IMPLEMENTED     (0x69U)
 #define CHAM_STATUS_INVALID_SLOT_TYPE   (0x72U)
 
+#define CHAM_TAG_TYPE_NTAG_213          (1100U)
 #define CHAM_TAG_TYPE_NTAG_215          (1101U)
+#define CHAM_TAG_TYPE_NTAG_216          (1102U)
+#define CHAM_SENSE_LF                   (1U)
 #define CHAM_SENSE_HF                   (2U)
 #define CHAM_MODE_TAG                   (0U)
 #define CHAM_NICK_MAX                   (32U)
+
+/* Status returned by GET_SLOT_TAG_NICK when a slot has no saved nickname. */
+#define CHAM_STATUS_FLASH_READ_FAIL     (0x71U)
+
+/* Largest NTAG this build can send from a saved tag (NTAG216 = 231 pages). */
+#define CHAM_TAG_MAX_PAGES              (231U)
+#define NTAG213_PAGES                   (45U)
+#define NTAG216_PAGES                   (231U)
 
 /* NTAG215 layout */
 #define NTAG215_PAGES                   (135U)
@@ -1100,6 +1114,322 @@ done:
 }
 
 /* ------------------------------------------------------------------------- */
+/* Sending a saved NFC tag (any NTAG size) to a slot                         */
+/* ------------------------------------------------------------------------- */
+
+typedef struct
+{
+    uint8_t  pages[CHAM_TAG_MAX_PAGES][NTAG215_PAGE_SIZE];
+    uint16_t pages_count;
+    uint8_t  version[NTAG_VERSION_SIZE];
+    bool     has_version;
+    uint8_t  signature[NTAG_SIG_SIZE];
+    bool     has_signature;
+    uint16_t cham_type;
+} cham_tag_t;
+
+/** Loads a POOM-saved Flipper `.nfc` tag of any NTAG size into a cham_tag_t. */
+static bool cham_tag_load_(const char *path, cham_tag_t *tag)
+{
+    char line[320];
+    FILE *f;
+    uint16_t dev_type = 0U;
+
+    memset(tag, 0, sizeof(*tag));
+
+    if(!sd_card_is_mounted() && (sd_card_mount() != ESP_OK))
+    {
+        return false;
+    }
+    f = fopen(path, "rb");
+    if(f == NULL)
+    {
+        return false;
+    }
+
+    while(fgets(line, sizeof(line), f) != NULL)
+    {
+        char *value;
+        if(strstr(line, "Device type") != NULL)
+        {
+            if(strstr(line, "NTAG213") != NULL)      dev_type = CHAM_TAG_TYPE_NTAG_213;
+            else if(strstr(line, "NTAG215") != NULL) dev_type = CHAM_TAG_TYPE_NTAG_215;
+            else if(strstr(line, "NTAG216") != NULL) dev_type = CHAM_TAG_TYPE_NTAG_216;
+        }
+        value = strchr(line, ':');
+        if(value == NULL)
+        {
+            continue;
+        }
+        *value++ = '\0';
+        while((*value == ' ') || (*value == '\t'))
+        {
+            value++;
+        }
+
+        if(strcmp(line, "Signature") == 0)
+        {
+            tag->has_signature = cham_hex_bytes_(value, tag->signature, NTAG_SIG_SIZE);
+        }
+        else if((strcmp(line, "Mifare version") == 0) || (strcmp(line, "Version bytes") == 0))
+        {
+            if(cham_hex_bytes_(value, tag->version, NTAG_VERSION_SIZE) &&
+               (tag->version[0] == 0x00U) && (tag->version[1] == 0x04U))
+            {
+                tag->has_version = true;
+            }
+        }
+        else if(strncmp(line, "Page ", 5U) == 0)
+        {
+            const unsigned long page = strtoul(&line[5], NULL, 10);
+            if((page < CHAM_TAG_MAX_PAGES) &&
+               cham_hex_bytes_(value, tag->pages[page], NTAG215_PAGE_SIZE))
+            {
+                if((uint16_t)(page + 1U) > tag->pages_count)
+                {
+                    tag->pages_count = (uint16_t)(page + 1U);
+                }
+            }
+        }
+    }
+    fclose(f);
+
+    /* Pick the Chameleon tag type: version byte 6, then the header, then size. */
+    if(tag->has_version)
+    {
+        switch(tag->version[6])
+        {
+            case 0x0FU: tag->cham_type = CHAM_TAG_TYPE_NTAG_213; break;
+            case 0x11U: tag->cham_type = CHAM_TAG_TYPE_NTAG_215; break;
+            case 0x13U: tag->cham_type = CHAM_TAG_TYPE_NTAG_216; break;
+            default: break;
+        }
+    }
+    if(tag->cham_type == 0U)
+    {
+        tag->cham_type = dev_type;
+    }
+    if(tag->cham_type == 0U)
+    {
+        if(tag->pages_count >= NTAG216_PAGES)      tag->cham_type = CHAM_TAG_TYPE_NTAG_216;
+        else if(tag->pages_count >= NTAG215_PAGES) tag->cham_type = CHAM_TAG_TYPE_NTAG_215;
+        else if(tag->pages_count >= NTAG213_PAGES) tag->cham_type = CHAM_TAG_TYPE_NTAG_213;
+    }
+
+    if((tag->cham_type == 0U) || (tag->pages_count < 16U))
+    {
+        return false;
+    }
+
+    /* Never send more pages than the chosen type can hold. */
+    {
+        uint16_t cap = NTAG215_PAGES;
+        if(tag->cham_type == CHAM_TAG_TYPE_NTAG_213)      cap = NTAG213_PAGES;
+        else if(tag->cham_type == CHAM_TAG_TYPE_NTAG_216) cap = NTAG216_PAGES;
+        if(tag->pages_count > cap)
+        {
+            tag->pages_count = cap;
+        }
+    }
+
+    /* Fill in a plausible version if the file had none. */
+    if(!tag->has_version)
+    {
+        static const uint8_t v213[NTAG_VERSION_SIZE] = {0x00U, 0x04U, 0x04U, 0x02U, 0x01U, 0x00U, 0x0FU, 0x03U};
+        static const uint8_t v215[NTAG_VERSION_SIZE] = {0x00U, 0x04U, 0x04U, 0x02U, 0x01U, 0x00U, 0x11U, 0x03U};
+        static const uint8_t v216[NTAG_VERSION_SIZE] = {0x00U, 0x04U, 0x04U, 0x02U, 0x01U, 0x00U, 0x13U, 0x03U};
+        const uint8_t *v = v215;
+        if(tag->cham_type == CHAM_TAG_TYPE_NTAG_213)      v = v213;
+        else if(tag->cham_type == CHAM_TAG_TYPE_NTAG_216) v = v216;
+        memcpy(tag->version, v, NTAG_VERSION_SIZE);
+    }
+    return true;
+}
+
+chameleon_link_result_t chameleon_link_send_tag(const char *abs_path,
+                                                uint8_t slot,
+                                                const char *nick,
+                                                chameleon_link_progress_cb_t progress,
+                                                chameleon_link_cancel_cb_t cancel,
+                                                void *ctx)
+{
+    cham_tag_t *tag;
+    chameleon_link_result_t r;
+    uint8_t buf[2U + (CHAM_PAGES_PER_WRITE * NTAG215_PAGE_SIZE)];
+    uint8_t version[2] = {0};
+    uint16_t status = 0U;
+    uint16_t resp_len = 0U;
+    char line[24];
+    uint8_t uid[7];
+
+    if((abs_path == NULL) || (slot >= CHAMELEON_LINK_SLOT_COUNT))
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+
+    tag = (cham_tag_t *)heap_caps_calloc(1U, sizeof(*tag), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(tag == NULL)
+    {
+        tag = (cham_tag_t *)calloc(1U, sizeof(*tag));
+    }
+    if(tag == NULL)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+    if(!cham_tag_load_(abs_path, tag))
+    {
+        free(tag);
+        return CHAMELEON_LINK_ERR_UNSUPPORTED;
+    }
+
+    /* The anti-collision UID must match pages 0-1, so take it from them. */
+    uid[0] = tag->pages[0][0];
+    uid[1] = tag->pages[0][1];
+    uid[2] = tag->pages[0][2];
+    uid[3] = tag->pages[1][0];
+    uid[4] = tag->pages[1][1];
+    uid[5] = tag->pages[1][2];
+    uid[6] = tag->pages[1][3];
+
+    r = cham_open_(progress, cancel, ctx);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        free(tag);
+        return r;
+    }
+
+    (void)snprintf(line, sizeof(line), "Setting up slot %u", (unsigned)(slot + 1U));
+    cham_progress_(progress, ctx, line, 3U, 4U);
+
+    r = cham_cmd_(CHAM_CMD_GET_APP_VERSION, NULL, 0U, &status, version, sizeof(version),
+                  &resp_len, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+    if((status == CHAM_STATUS_SUCCESS) && (resp_len >= 2U))
+    {
+        (void)snprintf(s_link.fw_version, sizeof(s_link.fw_version), "%u.%u",
+                       (unsigned)version[0], (unsigned)version[1]);
+    }
+
+    buf[0] = CHAM_MODE_TAG;
+    r = cham_cmd_ok_(CHAM_CMD_CHANGE_DEVICE_MODE, buf, 1U, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    buf[0] = slot;
+    r = cham_cmd_ok_(CHAM_CMD_SET_ACTIVE_SLOT, buf, 1U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    buf[0] = slot;
+    buf[1] = (uint8_t)(tag->cham_type >> 8);
+    buf[2] = (uint8_t)tag->cham_type;
+    r = cham_cmd_ok_(CHAM_CMD_SET_SLOT_TAG_TYPE, buf, 3U, CHAM_REPLY_TIMEOUT_MS);
+    if(r == CHAMELEON_LINK_ERR_REFUSED)
+    {
+        r = CHAMELEON_LINK_ERR_OLD_FW; /* PAR_ERR here means this NTAG is unknown */
+    }
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    r = cham_cmd_ok_(CHAM_CMD_SET_SLOT_DATA_DEFAULT, buf, 3U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    buf[0] = slot;
+    buf[1] = CHAM_SENSE_HF;
+    buf[2] = 1U;
+    r = cham_cmd_ok_(CHAM_CMD_SET_SLOT_ENABLE, buf, 3U, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    r = cham_cmd_(CHAM_CMD_MF0_GET_PAGE_COUNT, NULL, 0U, &status, buf, 1U, &resp_len,
+                  CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+    if(status == CHAM_STATUS_INVALID_CMD)
+    {
+        r = CHAMELEON_LINK_ERR_OLD_FW;
+        goto done;
+    }
+    if((status != CHAM_STATUS_SUCCESS) || (resp_len < 1U) || (buf[0] < tag->pages_count))
+    {
+        r = CHAMELEON_LINK_ERR_REFUSED;
+        goto done;
+    }
+
+    for(uint16_t page = 0U; page < tag->pages_count; page = (uint16_t)(page + CHAM_PAGES_PER_WRITE))
+    {
+        const uint16_t count = (uint16_t)(((tag->pages_count - page) > CHAM_PAGES_PER_WRITE) ?
+                                          CHAM_PAGES_PER_WRITE : (tag->pages_count - page));
+        if(cham_cancelled_(cancel, ctx))
+        {
+            r = CHAMELEON_LINK_CANCELLED;
+            goto done;
+        }
+        (void)snprintf(line, sizeof(line), "Writing %u%%",
+                       (unsigned)((page * 100U) / tag->pages_count));
+        cham_progress_(progress, ctx, line, 3U, 4U);
+
+        buf[0] = (uint8_t)page;
+        buf[1] = (uint8_t)count;
+        memcpy(&buf[2], tag->pages[page], (size_t)count * NTAG215_PAGE_SIZE);
+        r = cham_cmd_ok_(CHAM_CMD_MF0_WRITE_PAGES, buf,
+                         (uint16_t)(2U + (count * NTAG215_PAGE_SIZE)), CHAM_REPLY_TIMEOUT_MS);
+        if(r != CHAMELEON_LINK_OK) goto done;
+    }
+
+    buf[0] = 7U;
+    memcpy(&buf[1], uid, 7U);
+    buf[8] = 0x44U;
+    buf[9] = 0x00U;
+    buf[10] = 0x00U;
+    buf[11] = 0U;
+    r = cham_cmd_ok_(CHAM_CMD_HF14A_SET_ANTI_COLL, buf, 12U, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    r = cham_cmd_ok_(CHAM_CMD_MF0_SET_VERSION, tag->version, NTAG_VERSION_SIZE,
+                     CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    if(tag->has_signature)
+    {
+        r = cham_cmd_ok_(CHAM_CMD_MF0_SET_SIGNATURE, tag->signature, NTAG_SIG_SIZE,
+                         CHAM_REPLY_TIMEOUT_MS);
+        if(r != CHAMELEON_LINK_OK) goto done;
+    }
+
+    if((nick != NULL) && (nick[0] != '\0'))
+    {
+        uint8_t nick_buf[2U + CHAM_NICK_MAX];
+        size_t n = strlen(nick);
+        if(n > CHAM_NICK_MAX)
+        {
+            n = CHAM_NICK_MAX;
+            while((n > 0U) && (((uint8_t)nick[n] & 0xC0U) == 0x80U))
+            {
+                n--;
+            }
+        }
+        nick_buf[0] = slot;
+        nick_buf[1] = CHAM_SENSE_HF;
+        memcpy(&nick_buf[2], nick, n);
+        (void)cham_cmd_ok_(CHAM_CMD_SET_SLOT_TAG_NICK, nick_buf, (uint16_t)(2U + n),
+                           CHAM_SAVE_REPLY_TIMEOUT_MS);
+    }
+
+    cham_progress_(progress, ctx, "Saving", 4U, 4U);
+    r = cham_cmd_ok_(CHAM_CMD_SLOT_DATA_CONFIG_SAVE, NULL, 0U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+
+done:
+    free(tag);
+    if((r == CHAMELEON_LINK_ERR_CONNECT) || (r == CHAMELEON_LINK_ERR_NO_REPLY) ||
+       (r == CHAMELEON_LINK_ERR_PAIRING))
+    {
+        chameleon_link_close();
+    }
+    return r;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Reading slots and remote scanning                                         */
 /* ------------------------------------------------------------------------- */
 
@@ -1192,6 +1522,201 @@ chameleon_link_result_t chameleon_link_read_slot_kinds(chameleon_slot_kind_t *ki
             kind = cham_kind_from_type_(lf[i]);
         }
         kinds[i] = kind;
+    }
+    return CHAMELEON_LINK_OK;
+}
+
+/** A short display name for a Chameleon tag_specific_type_t value. */
+static const char *cham_type_name_(uint16_t t)
+{
+    switch(t)
+    {
+        case 0U:    return "empty";
+        /* NTAG / Ultralight block (1100..1108) */
+        case 1100U: return "NTAG213";
+        case 1101U: return "NTAG215";
+        case 1102U: return "NTAG216";
+        case 1103U: return "Ultralight";
+        case 1104U: return "Ultralight C";
+        case 1105U: return "UL EV1";
+        case 1106U: return "UL EV1";
+        case 1107U: return "NTAG210";
+        case 1108U: return "NTAG212";
+        /* MIFARE Classic (1000..1003) */
+        case 1000U: return "MIFARE Mini";
+        case 1001U: return "MIFARE 1K";
+        case 1002U: return "MIFARE 2K";
+        case 1003U: return "MIFARE 4K";
+        /* 125 kHz */
+        case 100U: case 101U: case 102U: case 103U: case 104U: return "EM410x";
+        case 150U: return "PAC";
+        case 170U: return "Viking";
+        case 180U: return "Jablotron";
+        case 200U: return "HID Prox";
+        case 201U: return "IOProx";
+        case 202U: return "Pyramid";
+        case 310U: return "IDTeck";
+        /* Legacy common types (1..8) from older Chameleon firmware */
+        case 1U: return "EM410x";
+        case 2U: return "MIFARE Mini";
+        case 3U: return "MIFARE 1K";
+        case 4U: return "MIFARE 2K";
+        case 5U: return "MIFARE 4K";
+        case 6U: return "NTAG213";
+        case 7U: return "NTAG215";
+        case 8U: return "NTAG216";
+        default: break;
+    }
+    return "Tag";
+}
+
+void chameleon_link_slot_label(const chameleon_slot_info_t *slot, char *out, size_t out_len)
+{
+    if((out == NULL) || (out_len == 0U))
+    {
+        return;
+    }
+    if(slot == NULL)
+    {
+        out[0] = '\0';
+        return;
+    }
+    if(slot->nick[0] != '\0')
+    {
+        (void)snprintf(out, out_len, "%s", slot->nick);
+        return;
+    }
+    {
+        const uint16_t t = (slot->hf_type != 0U) ? slot->hf_type : slot->lf_type;
+        (void)snprintf(out, out_len, "%s", cham_type_name_(t));
+    }
+}
+
+/** Reads one slot's nickname for a sense (HF/LF) into a printable ASCII string. */
+static void cham_read_nick_(uint8_t slot, uint8_t sense, char *out, size_t out_len)
+{
+    uint8_t req[2];
+    uint8_t resp[40];
+    uint16_t status = 0U;
+    uint16_t rlen = 0U;
+    size_t n;
+    size_t w = 0U;
+
+    if((out == NULL) || (out_len == 0U))
+    {
+        return;
+    }
+    out[0] = '\0';
+    req[0] = slot;
+    req[1] = sense;
+    if(cham_cmd_(CHAM_CMD_GET_SLOT_TAG_NICK, req, 2U, &status, resp, sizeof(resp), &rlen,
+                 CHAM_REPLY_TIMEOUT_MS) != CHAMELEON_LINK_OK)
+    {
+        return;
+    }
+    if((status != CHAM_STATUS_SUCCESS) || (rlen == 0U))
+    {
+        return; /* FLASH_READ_FAIL simply means no nickname is set */
+    }
+    n = rlen;
+    if(n > (out_len - 1U))
+    {
+        n = out_len - 1U;
+    }
+    for(size_t i = 0U; i < n; i++)
+    {
+        const uint8_t c = resp[i];
+        out[w++] = ((c >= 0x20U) && (c <= 0x7EU)) ? (char)c : '?';
+    }
+    out[w] = '\0';
+}
+
+chameleon_link_result_t chameleon_link_read_slots(chameleon_slot_info_t *slots,
+                                                  chameleon_link_progress_cb_t progress,
+                                                  chameleon_link_cancel_cb_t cancel,
+                                                  void *ctx)
+{
+    uint16_t hf[CHAMELEON_LINK_SLOT_COUNT];
+    uint16_t lf[CHAMELEON_LINK_SLOT_COUNT];
+    uint8_t enabled[2U * CHAMELEON_LINK_SLOT_COUNT];
+    bool have_enabled = false;
+    uint8_t active = 0xFFU;
+    uint16_t status = 0U;
+    uint16_t rlen = 0U;
+    chameleon_link_result_t r;
+
+    if(slots == NULL)
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+
+    r = cham_open_(progress, cancel, ctx);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    cham_progress_(progress, ctx, "Reading slots", 1U, 2U);
+    r = cham_get_slot_types_(hf, lf);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    /* Enabled flags and active slot are a nicety: carry on if unsupported. */
+    if((cham_cmd_(CHAM_CMD_GET_ENABLED_SLOTS, NULL, 0U, &status, enabled, sizeof(enabled),
+                  &rlen, CHAM_REPLY_TIMEOUT_MS) == CHAMELEON_LINK_OK) &&
+       (status == CHAM_STATUS_SUCCESS) && (rlen >= sizeof(enabled)))
+    {
+        have_enabled = true;
+    }
+    status = 0U;
+    rlen = 0U;
+    {
+        uint8_t a[1];
+        if((cham_cmd_(CHAM_CMD_GET_ACTIVE_SLOT, NULL, 0U, &status, a, sizeof(a), &rlen,
+                      CHAM_REPLY_TIMEOUT_MS) == CHAMELEON_LINK_OK) &&
+           (status == CHAM_STATUS_SUCCESS) && (rlen >= 1U))
+        {
+            active = a[0];
+        }
+    }
+
+    for(uint8_t i = 0U; i < CHAMELEON_LINK_SLOT_COUNT; i++)
+    {
+        chameleon_slot_kind_t kind = cham_kind_from_type_(hf[i]);
+        if((kind == CHAMELEON_SLOT_EMPTY) && (lf[i] != CHAM_TT_NONE))
+        {
+            kind = cham_kind_from_type_(lf[i]);
+        }
+        slots[i].kind = kind;
+        slots[i].hf_type = hf[i];
+        slots[i].lf_type = lf[i];
+        slots[i].hf_enabled = have_enabled ? (enabled[i * 2U] != 0U) : (hf[i] != CHAM_TT_NONE);
+        slots[i].lf_enabled = have_enabled ? (enabled[i * 2U + 1U] != 0U) : (lf[i] != CHAM_TT_NONE);
+        slots[i].active = (i == active);
+        slots[i].nick[0] = '\0';
+
+        if(cham_cancelled_(cancel, ctx))
+        {
+            return CHAMELEON_LINK_CANCELLED;
+        }
+        cham_progress_(progress, ctx, "Reading slots", 2U, 2U);
+
+        /* Pull the nickname for whichever sense actually holds a tag. */
+        if(hf[i] != CHAM_TT_NONE)
+        {
+            cham_read_nick_(i, CHAM_SENSE_HF, slots[i].nick, sizeof(slots[i].nick));
+        }
+        else if(lf[i] != CHAM_TT_NONE)
+        {
+            cham_read_nick_(i, CHAM_SENSE_LF, slots[i].nick, sizeof(slots[i].nick));
+        }
     }
     return CHAMELEON_LINK_OK;
 }
