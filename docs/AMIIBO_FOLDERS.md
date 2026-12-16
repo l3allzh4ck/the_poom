@@ -5,7 +5,9 @@ inside it, so Amiibo can be sorted into a folder per game.
 
 - Folders are shown first, in brackets, like `[Zelda]`. Amiibo follow.
   Both are sorted by name.
-- UP and DOWN move. A opens a folder, or starts the selected Amiibo.
+- UP and DOWN move one row. LEFT and RIGHT jump a whole screen (3 rows)
+  back or forward, and stop at the first or last entry.
+- A opens a folder, or starts the selected Amiibo.
 - B goes up one folder and lands on the folder you came from. In
   `MyAmiibo` itself, B goes back to the AMIIBO menu.
 - The title bar shows the folder you are in (first 13 characters).
