@@ -110,13 +110,17 @@ enum
 static StaticQueue_t s_queue_storage;
 static uint8_t s_queue_data[12 * sizeof(ac_key_t)];
 static QueueHandle_t s_keys;
+/* True while the on-screen keyboard is open, so long presses are queued too. */
+static volatile bool s_keyboard_open;
 
 static void button_callback(const poom_sbus_msg_t* msg, void* context)
 {
     if(!msg || msg->len < sizeof(button_event_msg_t)) return;
     button_event_msg_t event;
     memcpy(&event, msg->data, sizeof(event));
-    if(event.event != AC_PRESS_DOWN && event.event != AC_PRESS_UP && event.event != BUTTON_SINGLE_CLICK)
+    const bool keyboard_hold = s_keyboard_open && event.event == BUTTON_LONG_PRESS_START;
+    if(event.event != AC_PRESS_DOWN && event.event != AC_PRESS_UP && event.event != BUTTON_SINGLE_CLICK &&
+       !keyboard_hold)
         return;
     const ac_key_t key = {.button = event.button, .event = event.event};
     if(xQueueSend(context, &key, 0) != pdPASS && event.button == BUTTON_B)
@@ -152,12 +156,25 @@ static uint8_t next_click(void)
     }
 }
 
-/** Wait for the next press; used by the on-screen keyboard. */
+/** Wait for the next press. */
 static uint8_t next_press(void)
 {
     ac_key_t key;
     do { xQueueReceive(s_keys, &key, portMAX_DELAY); } while(key.event != AC_PRESS_DOWN);
     return key.button;
+}
+
+/** Wait for the next on-screen keyboard key: tap B deletes, hold B is back, hold A is OK. */
+static uint8_t next_keyboard_key(void)
+{
+    ac_key_t key;
+    uint8_t mapped;
+    do
+    {
+        xQueueReceive(s_keys, &key, portMAX_DELAY);
+        mapped = poom_ui_keyboard_map_event(key.button, key.event);
+    } while(mapped == POOM_UI_KEYBOARD_KEY_NONE);
+    return mapped;
 }
 
 static const char* array_label(const void* context, unsigned index)
@@ -672,18 +689,28 @@ static void save_match(ac_session_t* session, unsigned protocol)
     snprintf(name, sizeof(name), "%s", ir_aircon_protocol_name(protocol));
     poom_ui_keyboard_t keyboard;
     poom_ui_keyboard_init(&keyboard, name, sizeof(name), "REMOTE NAME");
+    bool saved = false;
+    s_keyboard_open = true;
     xQueueReset(s_keys);
     while(true)
     {
         poom_ui_keyboard_draw(&keyboard);
-        const uint8_t key = next_press();
-        if(key == BUTTON_B) return;
+        const uint8_t key = next_keyboard_key();
+        if(key == BUTTON_B) break;
         if(poom_ui_keyboard_handle_button(&keyboard, key) != POOM_UI_KEYBOARD_ACTION_ACCEPT || !*name) continue;
-        if(save_remote(name, protocol)) break;
+        s_keyboard_open = false;
+        if(save_remote(name, protocol))
+        {
+            saved = true;
+            break;
+        }
         if(prompt("SAVE FAILED", "Name used or SD error", "Try another name", "A:OK        B:BACK") == BUTTON_B)
-            return;
+            break;
+        s_keyboard_open = true;
         xQueueReset(s_keys);
     }
+    s_keyboard_open = false;
+    if(!saved) return;
     static const char* const done[] = {"Open remote", "Done"};
     if(pick("REMOTE SAVED", done, 2, 0) == 0) remote_screen(session, protocol, name);
 }

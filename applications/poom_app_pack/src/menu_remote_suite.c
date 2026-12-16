@@ -73,6 +73,8 @@ static StaticQueue_t s_queue_storage;
 static uint8_t s_queue_data[12 * sizeof(suite_key_t)];
 static QueueHandle_t s_keys;
 static atomic_bool s_list_controls;
+/* True while the on-screen keyboard is open, so taps and long presses are queued. */
+static atomic_bool s_keyboard_controls;
 
 static const char* const slot_names[SUITE_SLOTS] = {
     "POOM D-PAD UP", "POOM D-PAD DOWN", "POOM D-PAD LEFT", "POOM D-PAD RIGHT",
@@ -85,8 +87,12 @@ static void button_callback(const poom_sbus_msg_t* msg, void* context)
     if(!msg || msg->len < sizeof(button_event_msg_t)) return;
     button_event_msg_t event;
     memcpy(&event, msg->data, sizeof(event));
-    const bool list_click = event.event == BUTTON_SINGLE_CLICK && atomic_load(&s_list_controls);
-    if(event.event != PRESS_DOWN && !list_click &&
+    if(atomic_load(&s_keyboard_controls))
+    {
+        if(event.event != BUTTON_SINGLE_CLICK && event.event != BUTTON_LONG_PRESS_START) return;
+    }
+    else if(event.event != PRESS_DOWN &&
+            !(event.event == BUTTON_SINGLE_CLICK && atomic_load(&s_list_controls)) &&
        (event.event != PRESS_UP || (event.button != BUTTON_A && event.button != BUTTON_B))) return;
 
     const suite_key_t key = {.button = event.button, .event = event.event};
@@ -109,6 +115,36 @@ static uint8_t next_press(void)
     suite_key_t key;
     do { key = next_key(); } while(key.event != PRESS_DOWN);
     return key.button;
+}
+
+/** Run the on-screen keyboard until OK gives an accepted name (true) or B backs out (false).
+ *  Tap B deletes, hold B is back, hold A is OK. */
+static bool keyboard_entry(poom_ui_keyboard_t* keyboard, bool (*accept)(char* name), char* name)
+{
+    bool accepted = false;
+    atomic_store(&s_keyboard_controls, true);
+    xQueueReset(s_keys);
+    while(true)
+    {
+        poom_ui_keyboard_draw(keyboard);
+        const suite_key_t key = next_key();
+        const uint8_t mapped = poom_ui_keyboard_map_event(key.button, key.event);
+        if(mapped == POOM_UI_KEYBOARD_KEY_NONE) continue;
+        if(mapped == BUTTON_B) break;
+        if(poom_ui_keyboard_handle_button(keyboard, mapped) == POOM_UI_KEYBOARD_ACTION_ACCEPT && accept(name))
+        {
+            accepted = true;
+            break;
+        }
+    }
+    atomic_store(&s_keyboard_controls, false);
+    xQueueReset(s_keys);
+    return accepted;
+}
+
+static bool layout_name_ok(char* name)
+{
+    return *name != '\0';
 }
 
 static uint8_t next_mapping_key(void)
@@ -399,16 +435,7 @@ static bool folder_name_entry(char* name, const char* label)
 {
     poom_ui_keyboard_t keyboard;
     poom_ui_keyboard_init(&keyboard, name, REMOTE_ORDER_NAME_SIZE, label);
-    xQueueReset(s_keys);
-    while(true)
-    {
-        poom_ui_keyboard_draw(&keyboard);
-        const uint8_t key = next_press();
-        if(key == BUTTON_B) return false;
-        if(poom_ui_keyboard_handle_button(&keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT &&
-           remote_order_clean_name(name))
-            return true;
-    }
+    return keyboard_entry(&keyboard, remote_order_clean_name, name);
 }
 
 /** Ask for a new folder name. @return the new folder or -1. */
@@ -924,14 +951,7 @@ static bool name_layout(char* name)
 {
     poom_ui_keyboard_t keyboard;
     poom_ui_keyboard_init(&keyboard, name, 21, "REMOTE NAME");
-    while(true)
-    {
-        poom_ui_keyboard_draw(&keyboard);
-        const uint8_t key = next_press();
-        if(key == BUTTON_B) return false;
-        if(poom_ui_keyboard_handle_button(&keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT && *name)
-            return true;
-    }
+    return keyboard_entry(&keyboard, layout_name_ok, name);
 }
 
 static unsigned load_commands(FILE* file, suite_scratch_t* scratch, bool full_nec,
