@@ -1662,6 +1662,60 @@ static void menu_nfc_amiibo_go_up_(void)
 static void menu_nfc_emu_start_mful_image_(const char *rel_path, menu_nfc_state_t fail_return_state);
 
 /** A opens the selected folder, or starts the selected Amiibo. */
+/* Left/Right jump a whole screen of rows. The highlight keeps its row on
+ * screen and stops at the first or last entry. */
+static void menu_nfc_amiibo_page_(bool forward)
+{
+    const int count = (s_amiibo != NULL) ? (int)s_amiibo->list_count : 0;
+    int sel;
+    int scroll;
+    int max_scroll;
+
+    if(count <= 0)
+    {
+        return;
+    }
+    sel = s_amiibo->list_sel;
+    scroll = s_amiibo->list_scroll;
+    max_scroll = (count > VISIBLE_ROWS) ? (count - VISIBLE_ROWS) : 0;
+
+    if(forward)
+    {
+        if(scroll >= max_scroll)
+        {
+            sel = count - 1;
+        }
+        else
+        {
+            scroll += VISIBLE_ROWS;
+            if(scroll > max_scroll) scroll = max_scroll;
+            sel += VISIBLE_ROWS;
+            if(sel > (count - 1)) sel = count - 1;
+        }
+    }
+    else
+    {
+        if(scroll <= 0)
+        {
+            sel = 0;
+        }
+        else
+        {
+            scroll -= VISIBLE_ROWS;
+            if(scroll < 0) scroll = 0;
+            sel -= VISIBLE_ROWS;
+            if(sel < 0) sel = 0;
+        }
+    }
+    if(sel < scroll) sel = scroll;
+    if(sel >= (scroll + VISIBLE_ROWS)) sel = scroll + VISIBLE_ROWS - 1;
+    if(sel > (count - 1)) sel = count - 1;
+
+    s_amiibo->list_sel = (int16_t)sel;
+    s_amiibo->list_scroll = (int16_t)scroll;
+    s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+}
+
 static void menu_nfc_amiibo_open_selected_(void)
 {
     char rel_path[MENU_NFC_AMIIBO_PATH_MAX * 2U];
@@ -6535,6 +6589,10 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             s_amiibo->list_sel++;
             s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+        }
+        else if((ev.button == BTN_LEFT) || (ev.button == BTN_RIGHT))
+        {
+            menu_nfc_amiibo_page_(ev.button == BTN_RIGHT);
         }
         else if(ev.button == BTN_A)
         {
