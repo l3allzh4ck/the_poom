@@ -21,6 +21,7 @@
 #include "poom_ble_scan.h"
 #include "poom_ble_spam.h"
 #include "poom_ble_tracker.h"
+#include "poom_nfc_dump.h"
 #include "sd_card.h"
 
 /* ---------------------------------------------------------------------------
@@ -41,13 +42,43 @@
 #define CHAM_CMD_SET_SLOT_ENABLE        (1006U)
 #define CHAM_CMD_SET_SLOT_TAG_NICK      (1007U)
 #define CHAM_CMD_SLOT_DATA_CONFIG_SAVE  (1009U)
+#define CHAM_CMD_GET_SLOT_INFO          (1019U)
+#define CHAM_CMD_HF14A_SCAN             (2000U)
+#define CHAM_CMD_HF14A_RAW              (2010U)
 #define CHAM_CMD_HF14A_SET_ANTI_COLL    (4001U)
+#define CHAM_CMD_HF14A_GET_ANTI_COLL    (4018U)
+#define CHAM_CMD_MF0_READ_PAGES         (4021U)
 #define CHAM_CMD_MF0_WRITE_PAGES        (4022U)
+#define CHAM_CMD_MF0_GET_VERSION        (4023U)
 #define CHAM_CMD_MF0_SET_VERSION        (4024U)
+#define CHAM_CMD_MF0_GET_SIGNATURE      (4025U)
 #define CHAM_CMD_MF0_SET_SIGNATURE      (4026U)
 #define CHAM_CMD_MF0_GET_PAGE_COUNT     (4030U)
 
+/* Chameleon tag_specific_type_t values (tag_base_type.h). */
+#define CHAM_TT_NONE                    (0U)
+#define CHAM_TT_MIFARE_FIRST            (1000U)
+#define CHAM_TT_MIFARE_LAST             (1003U)
+#define CHAM_TT_NTAG_FIRST              (1100U)   /* NTAG213 .. NTAG212 block */
+#define CHAM_TT_NTAG_LAST               (1108U)
+#define CHAM_TT_LF_EM_FIRST             (100U)
+#define CHAM_TT_LF_LAST                 (399U)
+
+/* HF14A_RAW option bits (see rc522.c raw cmd bitfield). */
+#define CHAM_RAW_CHECK_CRC              (0x04U)
+#define CHAM_RAW_KEEP_FIELD             (0x08U)
+#define CHAM_RAW_AUTO_SELECT            (0x10U)
+#define CHAM_RAW_APPEND_CRC             (0x20U)
+#define CHAM_RAW_WAIT_RESP              (0x40U)
+#define CHAM_RAW_ACTIVATE_FIELD         (0x80U)
+
+#define CHAM_MODE_READER                (1U)
+#define CHAM_READ_PAGES_PER_CMD         (32U)   /* 32 pages = 128 bytes per reply */
+
 #define CHAM_STATUS_HF_TAG_OK           (0x00U)
+#define CHAM_STATUS_HF_TAG_NO           (0x01U)
+#define CHAM_STATUS_LF_TAG_OK           (0x40U)
+#define CHAM_STATUS_LF_TAG_NO_FOUND     (0x41U)
 #define CHAM_STATUS_PAR_ERR             (0x60U)
 #define CHAM_STATUS_INVALID_CMD         (0x67U)
 #define CHAM_STATUS_SUCCESS             (0x68U)
@@ -1068,6 +1099,609 @@ done:
     return r;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Reading slots and remote scanning                                         */
+/* ------------------------------------------------------------------------- */
+
+static chameleon_slot_kind_t cham_kind_from_type_(uint16_t t)
+{
+    if(t == CHAM_TT_NONE)
+    {
+        return CHAMELEON_SLOT_EMPTY;
+    }
+    if((t >= CHAM_TT_NTAG_FIRST) && (t <= CHAM_TT_NTAG_LAST))
+    {
+        return CHAMELEON_SLOT_NTAG; /* NTAG and Ultralight family */
+    }
+    if((t >= CHAM_TT_MIFARE_FIRST) && (t <= CHAM_TT_MIFARE_LAST))
+    {
+        return CHAMELEON_SLOT_MIFARE;
+    }
+    if((t >= CHAM_TT_LF_EM_FIRST) && (t <= CHAM_TT_LF_LAST))
+    {
+        return CHAMELEON_SLOT_LF;
+    }
+    return CHAMELEON_SLOT_OTHER;
+}
+
+/** Reads the 8 slots' (hf, lf) tag types with GET_SLOT_INFO. */
+static chameleon_link_result_t cham_get_slot_types_(uint16_t hf[CHAMELEON_LINK_SLOT_COUNT],
+                                                    uint16_t lf[CHAMELEON_LINK_SLOT_COUNT])
+{
+    uint8_t resp[4U * CHAMELEON_LINK_SLOT_COUNT];
+    uint16_t status = 0U;
+    uint16_t rlen = 0U;
+    const chameleon_link_result_t r =
+        cham_cmd_(CHAM_CMD_GET_SLOT_INFO, NULL, 0U, &status, resp, sizeof(resp), &rlen,
+                  CHAM_REPLY_TIMEOUT_MS);
+
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    if((status == CHAM_STATUS_INVALID_CMD) || (status == CHAM_STATUS_NOT_IMPLEMENTED))
+    {
+        return CHAMELEON_LINK_ERR_OLD_FW;
+    }
+    if((status != CHAM_STATUS_SUCCESS) || (rlen < sizeof(resp)))
+    {
+        return CHAMELEON_LINK_ERR_REFUSED;
+    }
+    for(uint8_t i = 0U; i < CHAMELEON_LINK_SLOT_COUNT; i++)
+    {
+        hf[i] = (uint16_t)(((uint16_t)resp[i * 4U] << 8) | resp[i * 4U + 1U]);
+        lf[i] = (uint16_t)(((uint16_t)resp[i * 4U + 2U] << 8) | resp[i * 4U + 3U]);
+    }
+    return CHAMELEON_LINK_OK;
+}
+
+chameleon_link_result_t chameleon_link_read_slot_kinds(chameleon_slot_kind_t *kinds,
+                                                       chameleon_link_progress_cb_t progress,
+                                                       chameleon_link_cancel_cb_t cancel,
+                                                       void *ctx)
+{
+    uint16_t hf[CHAMELEON_LINK_SLOT_COUNT];
+    uint16_t lf[CHAMELEON_LINK_SLOT_COUNT];
+    chameleon_link_result_t r;
+
+    if(kinds == NULL)
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+
+    r = cham_open_(progress, cancel, ctx);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    r = cham_get_slot_types_(hf, lf);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    for(uint8_t i = 0U; i < CHAMELEON_LINK_SLOT_COUNT; i++)
+    {
+        chameleon_slot_kind_t kind = cham_kind_from_type_(hf[i]);
+        if((kind == CHAMELEON_SLOT_EMPTY) && (lf[i] != CHAM_TT_NONE))
+        {
+            kind = cham_kind_from_type_(lf[i]);
+        }
+        kinds[i] = kind;
+    }
+    return CHAMELEON_LINK_OK;
+}
+
+/** Fills a dump's UID/ATQA/SAK from the active slot's anti-collision data. */
+static void cham_fill_id_from_anti_coll_(poom_nfc_dump_t *dump)
+{
+    uint8_t resp[64];
+    uint16_t status = 0U;
+    uint16_t rlen = 0U;
+
+    if(cham_cmd_(CHAM_CMD_HF14A_GET_ANTI_COLL, NULL, 0U, &status, resp, sizeof(resp), &rlen,
+                 CHAM_REPLY_TIMEOUT_MS) != CHAMELEON_LINK_OK)
+    {
+        return;
+    }
+    if((status != CHAM_STATUS_SUCCESS) || (rlen < 1U))
+    {
+        return;
+    }
+    const uint8_t uid_len = resp[0];
+    if((uid_len == 0U) || (uid_len > 10U) || (rlen < (uint16_t)(1U + uid_len + 3U)))
+    {
+        return;
+    }
+    dump->id.uid_len = (uid_len > POOM_NFC_CARD_UID_MAX) ? POOM_NFC_CARD_UID_MAX : uid_len;
+    memcpy(dump->id.uid, &resp[1], dump->id.uid_len);
+    dump->id.atqa[0] = resp[1U + uid_len];
+    dump->id.atqa[1] = resp[1U + uid_len + 1U];
+    dump->id.sak = resp[1U + uid_len + 2U];
+}
+
+chameleon_link_result_t chameleon_link_read_slot(uint8_t slot,
+                                                 const char *rel_dir,
+                                                 char *out_rel,
+                                                 size_t out_rel_len,
+                                                 chameleon_link_progress_cb_t progress,
+                                                 chameleon_link_cancel_cb_t cancel,
+                                                 void *ctx)
+{
+    poom_nfc_dump_t *dump;
+    uint16_t hf[CHAMELEON_LINK_SLOT_COUNT];
+    uint16_t lf[CHAMELEON_LINK_SLOT_COUNT];
+    uint8_t buf[8];
+    uint8_t resp[CHAM_READ_PAGES_PER_CMD * NTAG215_PAGE_SIZE];
+    uint16_t status = 0U;
+    uint16_t rlen = 0U;
+    chameleon_link_result_t r;
+    char name[24];
+    char line[24];
+    uint16_t nr_pages;
+
+    if((slot >= CHAMELEON_LINK_SLOT_COUNT) || (rel_dir == NULL))
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+
+    r = cham_open_(progress, cancel, ctx);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    buf[0] = CHAM_MODE_TAG;
+    (void)cham_cmd_ok_(CHAM_CMD_CHANGE_DEVICE_MODE, buf, 1U, CHAM_REPLY_TIMEOUT_MS);
+
+    r = cham_get_slot_types_(hf, lf);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    if(cham_kind_from_type_(hf[slot]) != CHAMELEON_SLOT_NTAG)
+    {
+        return CHAMELEON_LINK_ERR_UNSUPPORTED;
+    }
+
+    (void)snprintf(line, sizeof(line), "Reading slot %u", (unsigned)(slot + 1U));
+    cham_progress_(progress, ctx, line, 1U, 3U);
+
+    buf[0] = slot;
+    r = cham_cmd_ok_(CHAM_CMD_SET_ACTIVE_SLOT, buf, 1U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    r = cham_cmd_(CHAM_CMD_MF0_GET_PAGE_COUNT, NULL, 0U, &status, resp, 1U, &rlen,
+                  CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    if((status == CHAM_STATUS_INVALID_CMD) || (status == CHAM_STATUS_NOT_IMPLEMENTED))
+    {
+        return CHAMELEON_LINK_ERR_OLD_FW;
+    }
+    if(status == CHAM_STATUS_INVALID_SLOT_TYPE)
+    {
+        return CHAMELEON_LINK_ERR_UNSUPPORTED;
+    }
+    if((status != CHAM_STATUS_SUCCESS) || (rlen < 1U) || (resp[0] == 0U))
+    {
+        return CHAMELEON_LINK_ERR_REFUSED;
+    }
+    nr_pages = resp[0];
+    if(nr_pages > POOM_NFC_DUMP_MAX_PAGES)
+    {
+        nr_pages = POOM_NFC_DUMP_MAX_PAGES;
+    }
+
+    dump = (poom_nfc_dump_t *)heap_caps_calloc(1U, sizeof(*dump), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(dump == NULL)
+    {
+        dump = (poom_nfc_dump_t *)calloc(1U, sizeof(*dump));
+    }
+    if(dump == NULL)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+    dump->read_mode = POOM_NFC_DUMP_READ_FULL;
+    dump->read_ok = true;
+    dump->page_size = POOM_NFC_DUMP_PAGE_SIZE;
+    dump->id.type = 10U; /* NFC-A */
+
+    for(uint16_t page = 0U; page < nr_pages; page = (uint16_t)(page + CHAM_READ_PAGES_PER_CMD))
+    {
+        const uint16_t count = (uint16_t)(((nr_pages - page) > CHAM_READ_PAGES_PER_CMD) ?
+                                          CHAM_READ_PAGES_PER_CMD : (nr_pages - page));
+        if(cham_cancelled_(cancel, ctx))
+        {
+            free(dump);
+            return CHAMELEON_LINK_CANCELLED;
+        }
+        (void)snprintf(line, sizeof(line), "Reading %u%%",
+                       (unsigned)((page * 100U) / nr_pages));
+        cham_progress_(progress, ctx, line, 1U, 3U);
+
+        buf[0] = (uint8_t)page;
+        buf[1] = (uint8_t)count;
+        r = cham_cmd_(CHAM_CMD_MF0_READ_PAGES, buf, 2U, &status, resp, sizeof(resp), &rlen,
+                      CHAM_REPLY_TIMEOUT_MS);
+        if(r != CHAMELEON_LINK_OK)
+        {
+            free(dump);
+            return r;
+        }
+        if(status == CHAM_STATUS_INVALID_SLOT_TYPE)
+        {
+            free(dump);
+            return CHAMELEON_LINK_ERR_UNSUPPORTED;
+        }
+        if((status != CHAM_STATUS_SUCCESS) || (rlen < (uint16_t)(count * NTAG215_PAGE_SIZE)))
+        {
+            free(dump);
+            return CHAMELEON_LINK_ERR_REFUSED;
+        }
+        memcpy(dump->pages[page], resp, (size_t)count * NTAG215_PAGE_SIZE);
+    }
+    dump->pages_total = nr_pages;
+    dump->pages_read = nr_pages;
+
+    cham_progress_(progress, ctx, "Saving", 2U, 3U);
+
+    /* Version and signature, so a re-emulated Amiibo is complete. */
+    if((cham_cmd_(CHAM_CMD_MF0_GET_VERSION, NULL, 0U, &status, dump->version_bytes,
+                  sizeof(dump->version_bytes), &rlen, CHAM_REPLY_TIMEOUT_MS) == CHAMELEON_LINK_OK) &&
+       (status == CHAM_STATUS_SUCCESS) && (rlen >= sizeof(dump->version_bytes)))
+    {
+        dump->has_version_bytes = true;
+    }
+    if((cham_cmd_(CHAM_CMD_MF0_GET_SIGNATURE, NULL, 0U, &status, dump->signature,
+                  sizeof(dump->signature), &rlen, CHAM_REPLY_TIMEOUT_MS) == CHAMELEON_LINK_OK) &&
+       (status == CHAM_STATUS_SUCCESS) && (rlen >= sizeof(dump->signature)))
+    {
+        for(size_t i = 0U; i < sizeof(dump->signature); i++)
+        {
+            if(dump->signature[i] != 0U)
+            {
+                dump->has_signature = true;
+                break;
+            }
+        }
+    }
+
+    cham_fill_id_from_anti_coll_(dump);
+    if(dump->id.uid_len == 0U)
+    {
+        /* Fall back to the UID in pages 0-1. */
+        dump->id.uid_len = 7U;
+        dump->id.uid[0] = dump->pages[0][0];
+        dump->id.uid[1] = dump->pages[0][1];
+        dump->id.uid[2] = dump->pages[0][2];
+        dump->id.uid[3] = dump->pages[1][0];
+        dump->id.uid[4] = dump->pages[1][1];
+        dump->id.uid[5] = dump->pages[1][2];
+        dump->id.uid[6] = dump->pages[1][3];
+        dump->id.atqa[0] = 0x44U;
+        dump->id.atqa[1] = 0x00U;
+        dump->id.sak = 0x00U;
+    }
+
+    (void)snprintf(name, sizeof(name), "Chameleon slot %u", (unsigned)(slot + 1U));
+    r = (poom_nfc_dump_save_mful_named_to_sd(dump, rel_dir, name, out_rel, out_rel_len) == ESP_OK) ?
+        CHAMELEON_LINK_OK : CHAMELEON_LINK_ERR_SD;
+    free(dump);
+    return r;
+}
+
+/** Sends one HF14A_RAW command; returns reader status in @p status_out. */
+static chameleon_link_result_t cham_raw_(const uint8_t *payload, uint8_t plen, uint8_t opt,
+                                         uint8_t *resp, uint16_t resp_max, uint16_t *rlen,
+                                         uint16_t *status_out)
+{
+    uint8_t data[5U + 64U];
+
+    if(plen > 64U)
+    {
+        return CHAMELEON_LINK_ERR_REFUSED;
+    }
+    data[0] = opt;
+    data[1] = 0x00U;
+    data[2] = 0xC8U; /* response timeout 200 ms, big-endian */
+    data[3] = (uint8_t)(((uint16_t)plen * 8U) >> 8);
+    data[4] = (uint8_t)((uint16_t)plen * 8U);
+    if(plen > 0U)
+    {
+        memcpy(&data[5], payload, plen);
+    }
+    return cham_cmd_(CHAM_CMD_HF14A_RAW, data, (uint16_t)(5U + plen), status_out, resp, resp_max,
+                     rlen, CHAM_REPLY_TIMEOUT_MS);
+}
+
+/*
+ * The reader's RF field only stays on between HF14A_RAW commands while the
+ * keep_field bit is set, and auto_select re-runs the anti-collision each time.
+ * So every read below keeps the field on and selects the card only on the
+ * first command; the field is powered down for us when we switch the Chameleon
+ * back to tag mode at the end of the scan.
+ */
+#define CHAM_RAW_READ_BASE (CHAM_RAW_WAIT_RESP | CHAM_RAW_APPEND_CRC | \
+                            CHAM_RAW_CHECK_CRC | CHAM_RAW_KEEP_FIELD)
+
+/** Reads one Type-2 page group (4 pages) over the Chameleon's reader. */
+static chameleon_link_result_t cham_raw_read4_(uint8_t page, bool select,
+                                               uint8_t out16[16], bool *got)
+{
+    uint8_t payload[2] = {0x30U, page};
+    uint8_t opt = (uint8_t)CHAM_RAW_READ_BASE;
+    uint16_t status = 0U;
+    uint16_t rlen = 0U;
+    chameleon_link_result_t r;
+
+    if(select)
+    {
+        opt |= CHAM_RAW_AUTO_SELECT;
+    }
+    *got = false;
+    r = cham_raw_(payload, 2U, opt, out16, 16U, &rlen, &status);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    *got = (status == CHAM_STATUS_HF_TAG_OK) && (rlen >= 16U);
+    return CHAMELEON_LINK_OK;
+}
+
+/** NTAG/Ultralight total page count from the storage-size byte of GET_VERSION. */
+static uint16_t cham_t2t_pages_from_version_(const uint8_t version[8])
+{
+    switch(version[6])
+    {
+        case 0x0FU: return 45U;  /* NTAG213 */
+        case 0x11U: return 135U; /* NTAG215 */
+        case 0x13U: return 231U; /* NTAG216 */
+        case 0x0BU: return 20U;  /* Ultralight EV1 48 bytes */
+        case 0x0EU: return 41U;  /* Ultralight EV1 128 bytes */
+        default:    return 0U;
+    }
+}
+
+/** NTAG total page count from the capability container in page 3. */
+static uint16_t cham_t2t_pages_from_cc_(const uint8_t page3[4])
+{
+    if((page3[0] == 0xE1U) && (page3[1] == 0x10U))
+    {
+        switch(page3[2])
+        {
+            case 0x12U: return 45U;  /* NTAG213 */
+            case 0x3EU: return 135U; /* NTAG215 */
+            case 0x6DU: return 231U; /* NTAG216 */
+            default:    break;
+        }
+    }
+    return 0U;
+}
+
+chameleon_link_result_t chameleon_link_remote_scan(const char *rel_dir,
+                                                   char *out_rel,
+                                                   size_t out_rel_len,
+                                                   chameleon_link_progress_cb_t progress,
+                                                   chameleon_link_cancel_cb_t cancel,
+                                                   void *ctx)
+{
+    poom_nfc_dump_t *dump = NULL;
+    uint8_t buf[4];
+    uint8_t resp[64];
+    uint8_t page16[16];
+    uint16_t status = 0U;
+    uint16_t rlen = 0U;
+    chameleon_link_result_t r;
+    uint16_t total_pages;
+    uint8_t uid_len;
+    bool got = false;
+    char line[24];
+
+    if(rel_dir == NULL)
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+
+    r = cham_open_(progress, cancel, ctx);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    buf[0] = CHAM_MODE_READER;
+    r = cham_cmd_ok_(CHAM_CMD_CHANGE_DEVICE_MODE, buf, 1U, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        goto restore;
+    }
+
+    cham_progress_(progress, ctx, "Hold card to it", 1U, 3U);
+    r = cham_cmd_(CHAM_CMD_HF14A_SCAN, NULL, 0U, &status, resp, sizeof(resp), &rlen,
+                  CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        goto restore;
+    }
+    if((status != CHAM_STATUS_HF_TAG_OK) || (rlen < 1U))
+    {
+        r = CHAMELEON_LINK_ERR_NO_CARD;
+        goto restore;
+    }
+    uid_len = resp[0];
+    if((uid_len == 0U) || (uid_len > 10U) || (rlen < (uint16_t)(1U + uid_len + 3U)))
+    {
+        r = CHAMELEON_LINK_ERR_NO_CARD;
+        goto restore;
+    }
+
+    dump = (poom_nfc_dump_t *)heap_caps_calloc(1U, sizeof(*dump), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(dump == NULL)
+    {
+        dump = (poom_nfc_dump_t *)calloc(1U, sizeof(*dump));
+    }
+    if(dump == NULL)
+    {
+        r = CHAMELEON_LINK_ERR_NO_MEM;
+        goto restore;
+    }
+    dump->read_mode = POOM_NFC_DUMP_READ_FULL;
+    dump->read_ok = true;
+    dump->page_size = POOM_NFC_DUMP_PAGE_SIZE;
+    dump->id.type = 10U; /* NFC-A */
+    dump->id.uid_len = (uid_len > POOM_NFC_CARD_UID_MAX) ? POOM_NFC_CARD_UID_MAX : uid_len;
+    memcpy(dump->id.uid, &resp[1], dump->id.uid_len);
+    dump->id.atqa[0] = resp[1U + uid_len];
+    dump->id.atqa[1] = resp[1U + uid_len + 1U];
+    dump->id.sak = resp[1U + uid_len + 2U];
+
+    /* Only ISO14443A Type 2 (SAK 0x00) is saved in this build. */
+    if(dump->id.sak != 0x00U)
+    {
+        r = CHAMELEON_LINK_ERR_UNSUPPORTED;
+        goto restore;
+    }
+
+    cham_progress_(progress, ctx, "Reading card", 2U, 3U);
+
+    /*
+     * Size the tag first with GET_VERSION; this is also the command that opens
+     * the field and selects the card, and it keeps the field on for the page
+     * reads that follow. Fall back to the capability container, then NTAG215.
+     */
+    {
+        uint8_t version[8];
+        uint16_t vlen = 0U;
+        uint16_t vstatus = 0U;
+        const uint8_t vopt = (uint8_t)(CHAM_RAW_READ_BASE | CHAM_RAW_AUTO_SELECT);
+        const uint8_t vcmd = 0x60U;
+        total_pages = 0U;
+        if((cham_raw_(&vcmd, 1U, vopt, version, sizeof(version), &vlen, &vstatus) ==
+            CHAMELEON_LINK_OK) && (vstatus == CHAM_STATUS_HF_TAG_OK) && (vlen >= 8U))
+        {
+            total_pages = cham_t2t_pages_from_version_(version);
+            memcpy(dump->version_bytes, version, sizeof(dump->version_bytes));
+            dump->has_version_bytes = true;
+        }
+    }
+
+    /* Pages 0-3: re-select cleanly, then the CC in page 3 sizes NTAG tags. */
+    r = cham_raw_read4_(0U, true, page16, &got);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        goto restore;
+    }
+    if(!got)
+    {
+        r = CHAMELEON_LINK_ERR_NO_CARD;
+        goto restore;
+    }
+    memcpy(dump->pages[0], page16, 16U);
+
+    if(total_pages == 0U)
+    {
+        total_pages = cham_t2t_pages_from_cc_(dump->pages[3]);
+    }
+    if(total_pages == 0U)
+    {
+        total_pages = 135U; /* assume NTAG215 */
+    }
+    if(total_pages > POOM_NFC_DUMP_MAX_PAGES)
+    {
+        total_pages = POOM_NFC_DUMP_MAX_PAGES;
+    }
+
+    for(uint16_t page = 4U; page < total_pages; page = (uint16_t)(page + 4U))
+    {
+        if(cham_cancelled_(cancel, ctx))
+        {
+            r = CHAMELEON_LINK_CANCELLED;
+            goto restore;
+        }
+        (void)snprintf(line, sizeof(line), "Reading %u%%",
+                       (unsigned)((page * 100U) / total_pages));
+        cham_progress_(progress, ctx, line, 2U, 3U);
+
+        r = cham_raw_read4_((uint8_t)page, false, page16, &got);
+        if(r != CHAMELEON_LINK_OK)
+        {
+            goto restore;
+        }
+        if(!got)
+        {
+            /* Stop at the first unreadable page; keep what we have. */
+            total_pages = page;
+            break;
+        }
+        {
+            const uint16_t copy_pages =
+                (uint16_t)(((total_pages - page) > 4U) ? 4U : (total_pages - page));
+            memcpy(dump->pages[page], page16, (size_t)copy_pages * NTAG215_PAGE_SIZE);
+        }
+    }
+    dump->pages_total = total_pages;
+    dump->pages_read = total_pages;
+
+    /* Signature, best effort. The card is still selected and the field is on. */
+    {
+        uint8_t sig_payload[2] = {0x3CU, 0x00U};
+        uint16_t slen = 0U;
+        uint16_t sstatus = 0U;
+        const uint8_t sopt = (uint8_t)CHAM_RAW_READ_BASE;
+        if((cham_raw_(sig_payload, 2U, sopt, dump->signature, sizeof(dump->signature), &slen,
+                      &sstatus) == CHAMELEON_LINK_OK) && (sstatus == CHAM_STATUS_HF_TAG_OK) &&
+           (slen >= sizeof(dump->signature)))
+        {
+            for(size_t i = 0U; i < sizeof(dump->signature); i++)
+            {
+                if(dump->signature[i] != 0U)
+                {
+                    dump->has_signature = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    cham_progress_(progress, ctx, "Saving", 3U, 3U);
+    r = (poom_nfc_dump_save_mful_named_to_sd(dump, rel_dir, "Chameleon scan", out_rel,
+                                             out_rel_len) == ESP_OK) ?
+        CHAMELEON_LINK_OK : CHAMELEON_LINK_ERR_SD;
+
+restore:
+    /* Always hand the Chameleon back as a tag. */
+    buf[0] = CHAM_MODE_TAG;
+    (void)cham_cmd_ok_(CHAM_CMD_CHANGE_DEVICE_MODE, buf, 1U, CHAM_REPLY_TIMEOUT_MS);
+    if(dump != NULL)
+    {
+        free(dump);
+    }
+    if((r == CHAMELEON_LINK_ERR_CONNECT) || (r == CHAMELEON_LINK_ERR_NO_REPLY))
+    {
+        chameleon_link_close();
+    }
+    return r;
+}
+
 void chameleon_link_result_text(chameleon_link_result_t result, const char **line1, const char **line2)
 {
     const char *a = "Error";
@@ -1086,6 +1720,9 @@ void chameleon_link_result_text(chameleon_link_result_t result, const char **lin
         case CHAMELEON_LINK_ERR_NO_REPLY:  a = "No reply";         b = "Try again"; break;
         case CHAMELEON_LINK_ERR_OLD_FW:    a = "Old firmware";     b = "Update Chameleon"; break;
         case CHAMELEON_LINK_ERR_REFUSED:   a = "Chameleon refused"; b = "See serial log"; break;
+        case CHAMELEON_LINK_ERR_UNSUPPORTED: a = "Not an NTAG";     b = "Can't save yet"; break;
+        case CHAMELEON_LINK_ERR_NO_CARD:   a = "No card";          b = "Hold one to it"; break;
+        case CHAMELEON_LINK_ERR_SD:        a = "SD write failed";  b = "Check the card"; break;
         default: break;
     }
     if(line1 != NULL) *line1 = a;

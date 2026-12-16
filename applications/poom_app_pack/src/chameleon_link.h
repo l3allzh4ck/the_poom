@@ -4,6 +4,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -40,7 +41,22 @@ typedef enum
     CHAMELEON_LINK_ERR_NO_REPLY,   /**< Connected, but a command got no answer */
     CHAMELEON_LINK_ERR_OLD_FW,     /**< Firmware without NTAG215 slot commands */
     CHAMELEON_LINK_ERR_REFUSED,    /**< A command came back with an error status */
+    CHAMELEON_LINK_ERR_UNSUPPORTED,/**< Slot or card is a type this build can't save yet */
+    CHAMELEON_LINK_ERR_NO_CARD,    /**< Remote scan found no card on the Chameleon */
+    CHAMELEON_LINK_ERR_SD,         /**< Could not write the tag to the SD card */
 } chameleon_link_result_t;
+
+/**
+ * @brief What a Chameleon slot holds, for the slot picker.
+ */
+typedef enum
+{
+    CHAMELEON_SLOT_EMPTY = 0,  /**< No HF or LF tag enabled */
+    CHAMELEON_SLOT_NTAG,       /**< NTAG213/215/216 or Ultralight (can be read back) */
+    CHAMELEON_SLOT_MIFARE,     /**< MIFARE Classic (not saved yet) */
+    CHAMELEON_SLOT_LF,         /**< 125 kHz EM410x / HID (not saved yet) */
+    CHAMELEON_SLOT_OTHER,      /**< Some other tag type (not saved yet) */
+} chameleon_slot_kind_t;
 
 /**
  * @brief Progress callback: a short line for the screen plus step/total.
@@ -70,6 +86,69 @@ typedef bool (*chameleon_link_cancel_cb_t)(void *ctx);
 chameleon_link_result_t chameleon_link_send_amiibo(const char *abs_path,
                                                    uint8_t slot,
                                                    const char *nick,
+                                                   chameleon_link_progress_cb_t progress,
+                                                   chameleon_link_cancel_cb_t cancel,
+                                                   void *ctx);
+
+/**
+ * @brief Reads the kind of tag in each of the 8 Chameleon slots.
+ *
+ * Connects if needed. Fills @p kinds[0..7] so the slot picker can show which
+ * slots hold something this build can read back.
+ *
+ * @param kinds    Array of CHAMELEON_LINK_SLOT_COUNT entries, filled in.
+ * @param progress Optional progress callback.
+ * @param cancel   Optional cancel poll.
+ * @param ctx      Passed to both callbacks.
+ */
+chameleon_link_result_t chameleon_link_read_slot_kinds(chameleon_slot_kind_t *kinds,
+                                                       chameleon_link_progress_cb_t progress,
+                                                       chameleon_link_cancel_cb_t cancel,
+                                                       void *ctx);
+
+/**
+ * @brief Reads one Chameleon slot back and saves it to the SD card.
+ *
+ * The slot's emulated NTAG/Ultralight data is pulled over Bluetooth and written
+ * as a POOM `.nfc` file under @p rel_dir, so it appears in the NFC tags list.
+ * Slots that are empty or hold a type this build can't save yet return
+ * CHAMELEON_LINK_ERR_UNSUPPORTED.
+ *
+ * @param slot         Chameleon slot, 0 to 7.
+ * @param rel_dir      SD folder from the card root, e.g. "/nfc".
+ * @param[out] out_rel Filled with the saved path (e.g. "/nfc/Slot3.nfc"), may be NULL.
+ * @param out_rel_len  Size of @p out_rel.
+ * @param progress     Optional progress callback.
+ * @param cancel       Optional cancel poll.
+ * @param ctx          Passed to both callbacks.
+ */
+chameleon_link_result_t chameleon_link_read_slot(uint8_t slot,
+                                                 const char *rel_dir,
+                                                 char *out_rel,
+                                                 size_t out_rel_len,
+                                                 chameleon_link_progress_cb_t progress,
+                                                 chameleon_link_cancel_cb_t cancel,
+                                                 void *ctx);
+
+/**
+ * @brief Uses the Chameleon as a remote reader and saves what it finds.
+ *
+ * Puts the Chameleon into reader mode, reads a Type 2 (NTAG/Ultralight) card
+ * held to it, and writes it to the SD card as a POOM `.nfc` file under
+ * @p rel_dir. Returns CHAMELEON_LINK_ERR_NO_CARD if nothing is on the reader,
+ * or CHAMELEON_LINK_ERR_UNSUPPORTED for a card type this build can't save yet.
+ * The Chameleon is put back into emulator mode before returning.
+ *
+ * @param rel_dir      SD folder from the card root, e.g. "/nfc".
+ * @param[out] out_rel Filled with the saved path, may be NULL.
+ * @param out_rel_len  Size of @p out_rel.
+ * @param progress     Optional progress callback.
+ * @param cancel       Optional cancel poll.
+ * @param ctx          Passed to both callbacks.
+ */
+chameleon_link_result_t chameleon_link_remote_scan(const char *rel_dir,
+                                                   char *out_rel,
+                                                   size_t out_rel_len,
                                                    chameleon_link_progress_cb_t progress,
                                                    chameleon_link_cancel_cb_t cancel,
                                                    void *ctx);
