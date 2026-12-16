@@ -55,6 +55,7 @@ set(POOM_APP_PACK_REQUIRES
     esp_netif
     esp_system
     esp_wifi
+    lwip
     i2c
     ir
     mbedtls

@@ -72,3 +72,11 @@ CONFIG_UART_ISR_IN_IRAM=y
 CONFIG_ULP_COPROC_ENABLED=y
 CONFIG_ULP_COPROC_TYPE_LP_CORE=y
 CONFIG_ULP_COPROC_RESERVE_MEM=2048
+
+# =========================
+# POOM PARTY: upstream pass-through via lwIP NAPT (AP clients NAT'd out the
+# STA uplink). Enables NAPT support; the app only turns it on when a usable
+# same-channel uplink has an IP, else it stays clone-only.
+# =========================
+CONFIG_LWIP_IPV4_NAPT=y
+CONFIG_LWIP_L2_TO_L3_COPY=y

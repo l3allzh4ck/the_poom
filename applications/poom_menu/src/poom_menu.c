@@ -55,6 +55,7 @@
 #include "menu_ws2812_color.h"
 #include "menu_lua.h"
 #include "menu_karma.h"
+#include "menu_poom_party.h"
 #include "menu_midi.h"
 #include "menu_midi_harmony.h"
 #include "menu_nfc.h"
@@ -528,6 +529,13 @@ static void action_karma_(void)
     detach_menu_();
     vTaskDelay(pdMS_TO_TICKS(180U));
     menu_karma_init();
+}
+
+static void action_poom_party_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_poom_party_init();
 }
 
 /**
@@ -1323,6 +1331,7 @@ static const poom_menu_item_t s_apps_beast[] = {
     {"DEAUTH DET", action_deauth_detector_},
     {"FOX HUNT", action_fox_hunt_},
     {"KARMA", action_karma_},
+    {"POOM PARTY", action_poom_party_},
     {"SPAM WIFI", action_spam_wifi_},
     {"SPAM BLE", action_ble_spam_},
     {"CAPTIVE PORTAL", action_captive_},
