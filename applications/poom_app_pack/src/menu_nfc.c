@@ -4365,14 +4365,12 @@ static void menu_nfc_draw_emulate_sd_list_(void)
 {
     const int count = s_sd_dump_count;
     const bool restore = s_state == MENU_NFC_STATE_RESTORE_SD_LIST;
-    const bool amiibo = s_state == MENU_NFC_STATE_AMIIBO_LIST;
 
     if(count <= 0)
     {
-        menu_nfc_draw_frame_(restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC"));
+        menu_nfc_draw_frame_(restore ? "RESTORE" : "NFC");
         poom_arduboy_set_cursor(6, 30);
-        (void)poom_arduboy_print(restore ? F("No Classic dumps") :
-                                 (amiibo ? F("No saved Amiibo") : F("No SD dumps")));
+        (void)poom_arduboy_print(restore ? F("No Classic dumps") : F("No SD dumps"));
         poom_arduboy_set_cursor(72, 56);
         (void)poom_arduboy_print(F("B:BACK"));
         poom_arduboy_display();
@@ -4390,7 +4388,7 @@ static void menu_nfc_draw_emulate_sd_list_(void)
     if(s_sd_dump_scroll < 0) s_sd_dump_scroll = 0;
     if(s_sd_dump_scroll > max_scroll) s_sd_dump_scroll = max_scroll;
 
-    menu_nfc_draw_frame_(restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC"));
+    menu_nfc_draw_frame_(restore ? "RESTORE" : "NFC");
 
     for(int row = 0; row < VISIBLE_ROWS; row++)
     {
@@ -4403,34 +4401,14 @@ static void menu_nfc_draw_emulate_sd_list_(void)
         const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
         poom_arduboy_set_cursor(2, y);
         char line[22];
-        if(amiibo)
-        {
-            menu_nfc_format_scrolling_name_(line,
-                                            sizeof(line),
-                                            s_sd_dump_files[idx].name,
-                                            19U,
-                                            idx == s_sd_dump_selected);
-        }
-        else
-        {
-            (void)snprintf(line, sizeof(line), "%s%.17s",
-                           restore ? "MFC:" : "NFC:", s_sd_dump_files[idx].name);
-        }
+        (void)snprintf(line, sizeof(line), "%s%.17s",
+                       restore ? "MFC:" : "NFC:", s_sd_dump_files[idx].name);
         (void)poom_arduboy_print(line);
 
         if(idx == s_sd_dump_selected)
         {
             poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
         }
-    }
-
-    if(amiibo && (s_sd_dump_scroll > 0))
-    {
-        poom_arduboy_fill_triangle(124, 12, 120, 16, 127, 16, WHITE);
-    }
-    if(amiibo && ((s_sd_dump_scroll + VISIBLE_ROWS) < count))
-    {
-        poom_arduboy_fill_triangle(120, 48, 127, 48, 124, 52, WHITE);
     }
 
     poom_arduboy_set_cursor(0, 56);
