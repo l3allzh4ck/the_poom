@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 THE POOM
+
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @file chameleon_link.h
+ * @brief Sends an Amiibo (NTAG215) dump to a Chameleon Ultra over Bluetooth LE.
+ *
+ * The POOM acts as a remote: it finds the Chameleon by its advertised name,
+ * connects to its Nordic UART service and uses the Chameleon's published
+ * command protocol to turn one slot into an NTAG215, write every page, set
+ * the UID, version and signature, name the slot and save it. The Chameleon
+ * then emulates the Amiibo by itself, so it is the Chameleon that gets tapped
+ * on the console.
+ *
+ * Needs Chameleon firmware v2.1.0 or later (proper NTAG215 emulation) with
+ * Bluetooth pairing turned off (the factory setting).
+ */
+
+#define CHAMELEON_LINK_SLOT_COUNT (8U)
+
+typedef enum
+{
+    CHAMELEON_LINK_OK = 0,
+    CHAMELEON_LINK_CANCELLED,
+    CHAMELEON_LINK_ERR_FILE,       /**< Dump unreadable or not an NTAG215 */
+    CHAMELEON_LINK_ERR_NO_MEM,
+    CHAMELEON_LINK_ERR_BT,         /**< Bluetooth stack failed to start */
+    CHAMELEON_LINK_ERR_NOT_FOUND,  /**< No Chameleon advertising nearby */
+    CHAMELEON_LINK_ERR_CONNECT,    /**< Found, but connecting or discovery failed */
+    CHAMELEON_LINK_ERR_PAIRING,    /**< Chameleon asks for a pairing PIN */
+    CHAMELEON_LINK_ERR_NO_REPLY,   /**< Connected, but a command got no answer */
+    CHAMELEON_LINK_ERR_OLD_FW,     /**< Firmware without NTAG215 slot commands */
+    CHAMELEON_LINK_ERR_REFUSED,    /**< A command came back with an error status */
+} chameleon_link_result_t;
+
+/**
+ * @brief Progress callback: a short line for the screen plus step/total.
+ */
+typedef void (*chameleon_link_progress_cb_t)(const char *line, uint8_t step, uint8_t total, void *ctx);
+
+/**
+ * @brief Cancel poll: return true to stop as soon as possible.
+ */
+typedef bool (*chameleon_link_cancel_cb_t)(void *ctx);
+
+/**
+ * @brief Loads an Amiibo dump from the SD card and sends it to a Chameleon slot.
+ *
+ * Blocks until done, failed or cancelled. Starts Bluetooth and connects if
+ * needed; the link stays up afterwards so the next send is quick. Call
+ * chameleon_link_close() when leaving the screen.
+ *
+ * @param abs_path Full path of a Flipper-style .nfc file or a raw 532/540/572
+ *                 byte dump.
+ * @param slot     Chameleon slot, 0 to 7 (shown as 1 to 8 on the Chameleon).
+ * @param nick     Slot nickname (up to 32 bytes are used), may be NULL.
+ * @param progress Optional progress callback.
+ * @param cancel   Optional cancel poll.
+ * @param ctx      Passed to both callbacks.
+ */
+chameleon_link_result_t chameleon_link_send_amiibo(const char *abs_path,
+                                                   uint8_t slot,
+                                                   const char *nick,
+                                                   chameleon_link_progress_cb_t progress,
+                                                   chameleon_link_cancel_cb_t cancel,
+                                                   void *ctx);
+
+/**
+ * @brief True while connected to a Chameleon and ready for commands.
+ */
+bool chameleon_link_is_connected(void);
+
+/**
+ * @brief Firmware version the Chameleon reported, as "2.3", or "" if unknown.
+ */
+const char *chameleon_link_fw_version(void);
+
+/**
+ * @brief Two short screen lines describing a result.
+ */
+void chameleon_link_result_text(chameleon_link_result_t result, const char **line1, const char **line2);
+
+/**
+ * @brief Disconnects and shuts the Bluetooth stack down.
+ */
+void chameleon_link_close(void);
+
+#ifdef __cplusplus
+}
+#endif

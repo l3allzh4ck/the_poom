@@ -1,0 +1,1093 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 THE POOM
+
+#include "chameleon_link.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_attr.h"
+#include "esp_err.h"
+#include "esp_gap_ble_api.h"
+#include "esp_gattc_api.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/task.h"
+#include "poom_ble_detector.h"
+#include "poom_ble_gatt_client.h"
+#include "poom_ble_scan.h"
+#include "poom_ble_spam.h"
+#include "poom_ble_tracker.h"
+#include "sd_card.h"
+
+/* ---------------------------------------------------------------------------
+ * Chameleon Ultra protocol (RfidResearchGroup/ChameleonUltra, docs/protocol.md)
+ *
+ * Frame: SOF 0x11 | LRC1 0xEF | CMD u16 | STATUS u16 | LEN u16 | LRC2 | DATA | LRC3
+ * Multi-byte fields are big-endian. LRC is the two's complement of the byte sum.
+ * ------------------------------------------------------------------------- */
+#define CHAM_SOF                        (0x11U)
+#define CHAM_FRAME_OVERHEAD             (10U)
+#define CHAM_MAX_DATA                   (512U)
+
+#define CHAM_CMD_GET_APP_VERSION        (1000U)
+#define CHAM_CMD_CHANGE_DEVICE_MODE     (1001U)
+#define CHAM_CMD_SET_ACTIVE_SLOT        (1003U)
+#define CHAM_CMD_SET_SLOT_TAG_TYPE      (1004U)
+#define CHAM_CMD_SET_SLOT_DATA_DEFAULT  (1005U)
+#define CHAM_CMD_SET_SLOT_ENABLE        (1006U)
+#define CHAM_CMD_SET_SLOT_TAG_NICK      (1007U)
+#define CHAM_CMD_SLOT_DATA_CONFIG_SAVE  (1009U)
+#define CHAM_CMD_HF14A_SET_ANTI_COLL    (4001U)
+#define CHAM_CMD_MF0_WRITE_PAGES        (4022U)
+#define CHAM_CMD_MF0_SET_VERSION        (4024U)
+#define CHAM_CMD_MF0_SET_SIGNATURE      (4026U)
+#define CHAM_CMD_MF0_GET_PAGE_COUNT     (4030U)
+
+#define CHAM_STATUS_HF_TAG_OK           (0x00U)
+#define CHAM_STATUS_PAR_ERR             (0x60U)
+#define CHAM_STATUS_INVALID_CMD         (0x67U)
+#define CHAM_STATUS_SUCCESS             (0x68U)
+#define CHAM_STATUS_NOT_IMPLEMENTED     (0x69U)
+#define CHAM_STATUS_INVALID_SLOT_TYPE   (0x72U)
+
+#define CHAM_TAG_TYPE_NTAG_215          (1101U)
+#define CHAM_SENSE_HF                   (2U)
+#define CHAM_MODE_TAG                   (0U)
+#define CHAM_NICK_MAX                   (32U)
+
+/* NTAG215 layout */
+#define NTAG215_PAGES                   (135U)
+#define NTAG215_PAGE_SIZE               (4U)
+#define NTAG215_BYTES                   (NTAG215_PAGES * NTAG215_PAGE_SIZE)
+#define NTAG215_DYN_LOCK_PAGE           (130U)
+#define NTAG215_CFG0_PAGE               (131U)
+#define NTAG215_CFG1_PAGE               (132U)
+#define NTAG215_PWD_PAGE                (133U)
+#define NTAG215_PACK_PAGE               (134U)
+#define NTAG_SIG_SIZE                   (32U)
+#define NTAG_VERSION_SIZE               (8U)
+#define CHAM_PAGES_PER_WRITE            (16U)
+
+/* Nordic UART Service, little-endian as Bluedroid stores 128-bit UUIDs. */
+#define NUS_UUID128(short_lo)                                                   \
+    { 0x9EU, 0xCAU, 0xDCU, 0x24U, 0x0EU, 0xE5U, 0xA9U, 0xE0U,                   \
+      0x93U, 0xF3U, 0xA3U, 0xB5U, (short_lo), 0x00U, 0x40U, 0x6EU }
+
+static const uint8_t k_nus_service_uuid[16] = NUS_UUID128(0x01U);
+static const uint8_t k_nus_rx_uuid[16] = NUS_UUID128(0x02U);      /* POOM writes here */
+static const uint8_t k_nus_tx_uuid[16] = NUS_UUID128(0x03U);      /* Chameleon notifies */
+
+#define CHAM_NAME_PREFIX                "Chameleon"
+
+#define CHAM_FIND_TIMEOUT_MS            (20000U)
+#define CHAM_CONNECT_TIMEOUT_MS         (12000U)
+#define CHAM_WRITE_TIMEOUT_MS           (3000U)
+#define CHAM_REPLY_TIMEOUT_MS           (4000U)
+#define CHAM_SAVE_REPLY_TIMEOUT_MS      (8000U)
+#define CHAM_POLL_MS                    (100U)
+
+#define BIT_FOUND                       (1U << 0)
+#define BIT_READY                       (1U << 1)
+#define BIT_WRITE_DONE                  (1U << 2)
+#define BIT_REPLY                       (1U << 3)
+#define BIT_DISCONNECTED                (1U << 4)
+#define BIT_OPEN_FAILED                 (1U << 5)
+#define BIT_NEEDS_PAIRING               (1U << 6)
+
+typedef struct
+{
+    uint8_t pages[NTAG215_PAGES][NTAG215_PAGE_SIZE];
+    uint8_t uid[7];
+    uint8_t version[NTAG_VERSION_SIZE];
+    uint8_t signature[NTAG_SIG_SIZE];
+    bool signature_set;
+} cham_dump_t;
+
+typedef struct
+{
+    EventGroupHandle_t events;
+    portMUX_TYPE lock;
+    bool started;
+    bool ready;
+    bool found;
+    esp_bd_addr_t bda;
+    esp_gatt_if_t gattc_if;
+    uint16_t conn_id;
+    uint16_t svc_start;
+    uint16_t svc_end;
+    uint16_t rx_handle;
+    uint16_t mtu;
+    esp_gatt_status_t write_status;
+    /* Reply reassembly: notifications may split one frame. */
+    uint8_t rx_buf[CHAM_FRAME_OVERHEAD + CHAM_MAX_DATA];
+    uint16_t rx_len;
+    uint8_t reply[CHAM_FRAME_OVERHEAD + CHAM_MAX_DATA];
+    uint16_t reply_len;
+    char fw_version[8];
+} cham_link_t;
+
+EXT_RAM_BSS_ATTR static cham_link_t s_link;
+static bool s_link_init = false;
+
+/* ------------------------------------------------------------------------- */
+/* Small helpers                                                             */
+/* ------------------------------------------------------------------------- */
+
+static uint8_t cham_lrc_(const uint8_t *data, size_t len)
+{
+    uint8_t sum = 0U;
+    for(size_t i = 0U; i < len; i++)
+    {
+        sum = (uint8_t)(sum + data[i]);
+    }
+    return (uint8_t)(0x100U - sum);
+}
+
+static void cham_progress_(chameleon_link_progress_cb_t cb, void *ctx, const char *line,
+                           uint8_t step, uint8_t total)
+{
+    if(cb != NULL)
+    {
+        cb(line, step, total, ctx);
+    }
+}
+
+static bool cham_cancelled_(chameleon_link_cancel_cb_t cb, void *ctx)
+{
+    return (cb != NULL) && cb(ctx);
+}
+
+static bool cham_uuid128_eq_(const esp_bt_uuid_t *uuid, const uint8_t want[16])
+{
+    return (uuid != NULL) && (uuid->len == ESP_UUID_LEN_128) &&
+           (memcmp(uuid->uuid.uuid128, want, 16U) == 0);
+}
+
+static void cham_link_init_once_(void)
+{
+    if(s_link_init)
+    {
+        return;
+    }
+    memset(&s_link, 0, sizeof(s_link));
+    portMUX_INITIALIZE(&s_link.lock);
+    s_link.events = xEventGroupCreate();
+    s_link.gattc_if = ESP_GATT_IF_NONE;
+    s_link_init = (s_link.events != NULL);
+}
+
+static void cham_link_reset_session_(void)
+{
+    taskENTER_CRITICAL(&s_link.lock);
+    s_link.ready = false;
+    s_link.found = false;
+    memset(s_link.bda, 0, sizeof(s_link.bda));
+    s_link.gattc_if = ESP_GATT_IF_NONE;
+    s_link.conn_id = 0U;
+    s_link.svc_start = 0U;
+    s_link.svc_end = 0U;
+    s_link.rx_handle = 0U;
+    s_link.mtu = 23U;
+    s_link.rx_len = 0U;
+    s_link.reply_len = 0U;
+    taskEXIT_CRITICAL(&s_link.lock);
+    (void)xEventGroupClearBits(s_link.events, 0x00FFFFFFU);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Dump loading                                                              */
+/* ------------------------------------------------------------------------- */
+
+static bool cham_hex_bytes_(const char *text, uint8_t *out, size_t count)
+{
+    size_t n = 0U;
+    const char *p = text;
+
+    while((*p != '\0') && (n < count))
+    {
+        while((*p == ' ') || (*p == '\t'))
+        {
+            p++;
+        }
+        if(!isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1]))
+        {
+            break;
+        }
+        char pair[3] = {p[0], p[1], '\0'};
+        out[n++] = (uint8_t)strtoul(pair, NULL, 16);
+        p += 2;
+    }
+    return n == count;
+}
+
+static bool cham_dump_load_text_(FILE *f, cham_dump_t *dump)
+{
+    char line[320];
+    bool is_mful = false;
+    uint16_t pages_seen = 0U;
+
+    rewind(f);
+    while(fgets(line, sizeof(line), f) != NULL)
+    {
+        char *value = strchr(line, ':');
+        if((strstr(line, "Mifare Ultralight") != NULL) || (strstr(line, "NTAG") != NULL))
+        {
+            is_mful = true;
+        }
+        if(value == NULL)
+        {
+            continue;
+        }
+        *value++ = '\0';
+        while((*value == ' ') || (*value == '\t'))
+        {
+            value++;
+        }
+
+        if(strcmp(line, "Signature") == 0)
+        {
+            dump->signature_set = cham_hex_bytes_(value, dump->signature, NTAG_SIG_SIZE);
+        }
+        else if((strcmp(line, "Mifare version") == 0) || (strcmp(line, "Version bytes") == 0))
+        {
+            uint8_t version[NTAG_VERSION_SIZE];
+            if(cham_hex_bytes_(value, version, sizeof(version)) &&
+               (version[0] == 0x00U) && (version[1] == 0x04U))
+            {
+                memcpy(dump->version, version, sizeof(version));
+            }
+        }
+        else if(strncmp(line, "Page ", 5U) == 0)
+        {
+            const unsigned long page = strtoul(&line[5], NULL, 10);
+            if((page < NTAG215_PAGES) && cham_hex_bytes_(value, dump->pages[page], NTAG215_PAGE_SIZE))
+            {
+                if((page + 1U) > pages_seen)
+                {
+                    pages_seen = (uint16_t)(page + 1U);
+                }
+            }
+        }
+    }
+
+    /* 135 pages is a full NTAG215; older POOM saves have 136 (the extra one is
+     * a wrapped copy of page 0, ignored above). A dump that stops at page 129
+     * still holds every Amiibo byte, so accept it too. */
+    return is_mful && (pages_seen >= 130U);
+}
+
+static bool cham_dump_load_(const char *path, cham_dump_t *dump)
+{
+    static const uint8_t ntag215_version[NTAG_VERSION_SIZE] =
+        {0x00U, 0x04U, 0x04U, 0x02U, 0x01U, 0x00U, 0x11U, 0x03U};
+    FILE *f;
+    long size;
+    bool ok;
+
+    memset(dump, 0, sizeof(*dump));
+    memcpy(dump->version, ntag215_version, sizeof(dump->version));
+
+    if(!sd_card_is_mounted() && (sd_card_mount() != ESP_OK))
+    {
+        return false;
+    }
+    f = fopen(path, "rb");
+    if(f == NULL)
+    {
+        return false;
+    }
+    if(fseek(f, 0, SEEK_END) != 0)
+    {
+        fclose(f);
+        return false;
+    }
+    size = ftell(f);
+    rewind(f);
+
+    if((size == 532L) || (size == 540L) || (size == 572L))
+    {
+        /* Raw Amiibo dumps: 532 lacks PWD/PACK, 572 adds 32 bytes we skip. */
+        const size_t want = (size == 532L) ? 532U : NTAG215_BYTES;
+        ok = fread(dump->pages, 1U, want, f) == want;
+    }
+    else
+    {
+        ok = cham_dump_load_text_(f, dump);
+    }
+    fclose(f);
+
+    if(!ok || (dump->version[6] != 0x11U))
+    {
+        return false; /* Not an NTAG215 */
+    }
+
+    /* The anti-collision UID must match pages 0-1, so take it from them. */
+    dump->uid[0] = dump->pages[0][0];
+    dump->uid[1] = dump->pages[0][1];
+    dump->uid[2] = dump->pages[0][2];
+    dump->uid[3] = dump->pages[1][0];
+    dump->uid[4] = dump->pages[1][1];
+    dump->uid[5] = dump->pages[1][2];
+    dump->uid[6] = dump->pages[1][3];
+
+    if(!dump->signature_set)
+    {
+        for(size_t i = 0U; i < NTAG_SIG_SIZE; i++)
+        {
+            if(dump->signature[i] != 0U)
+            {
+                dump->signature_set = true;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+static bool cham_dump_is_amiibo_(const cham_dump_t *dump)
+{
+    static const uint8_t amiibo_cc[4] = {0xF1U, 0x10U, 0xFFU, 0xEEU};
+    return memcmp(dump->pages[3], amiibo_cc, sizeof(amiibo_cc)) == 0;
+}
+
+/**
+ * A reader never sees PWD and PACK, so dumps hold zeros there. Amiibo use a
+ * password derived from the UID and PACK 80 80, which the console checks.
+ */
+static void cham_dump_fix_amiibo_(cham_dump_t *dump)
+{
+    static const uint8_t cfg_dyn_lock[4] = {0x01U, 0x00U, 0x0FU, 0xBDU};
+    static const uint8_t cfg0[4] = {0x00U, 0x00U, 0x00U, 0x04U};
+    static const uint8_t cfg1[4] = {0x5FU, 0x00U, 0x00U, 0x00U};
+    static const uint8_t zero[12] = {0};
+    const uint8_t *u = dump->uid;
+
+    if(!cham_dump_is_amiibo_(dump))
+    {
+        return;
+    }
+
+    if(memcmp(dump->pages[NTAG215_DYN_LOCK_PAGE], zero, sizeof(zero)) == 0)
+    {
+        memcpy(dump->pages[NTAG215_DYN_LOCK_PAGE], cfg_dyn_lock, 4U);
+        memcpy(dump->pages[NTAG215_CFG0_PAGE], cfg0, 4U);
+        memcpy(dump->pages[NTAG215_CFG1_PAGE], cfg1, 4U);
+    }
+
+    dump->pages[NTAG215_PWD_PAGE][0] = (uint8_t)(0xAAU ^ u[1] ^ u[3]);
+    dump->pages[NTAG215_PWD_PAGE][1] = (uint8_t)(0x55U ^ u[2] ^ u[4]);
+    dump->pages[NTAG215_PWD_PAGE][2] = (uint8_t)(0xAAU ^ u[3] ^ u[5]);
+    dump->pages[NTAG215_PWD_PAGE][3] = (uint8_t)(0x55U ^ u[4] ^ u[6]);
+    dump->pages[NTAG215_PACK_PAGE][0] = 0x80U;
+    dump->pages[NTAG215_PACK_PAGE][1] = 0x80U;
+    dump->pages[NTAG215_PACK_PAGE][2] = 0x00U;
+    dump->pages[NTAG215_PACK_PAGE][3] = 0x00U;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Bluetooth callbacks (run in the Bluedroid task)                           */
+/* ------------------------------------------------------------------------- */
+
+static void cham_rx_bytes_(const uint8_t *data, uint16_t len)
+{
+    bool complete = false;
+
+    taskENTER_CRITICAL(&s_link.lock);
+    for(uint16_t i = 0U; i < len; i++)
+    {
+        if((s_link.rx_len == 0U) && (data[i] != CHAM_SOF))
+        {
+            continue; /* resync on SOF */
+        }
+        if(s_link.rx_len >= sizeof(s_link.rx_buf))
+        {
+            s_link.rx_len = 0U;
+            continue;
+        }
+        s_link.rx_buf[s_link.rx_len++] = data[i];
+        if(s_link.rx_len >= CHAM_FRAME_OVERHEAD)
+        {
+            const uint16_t data_len = (uint16_t)(((uint16_t)s_link.rx_buf[6] << 8) | s_link.rx_buf[7]);
+            if(data_len > CHAM_MAX_DATA)
+            {
+                s_link.rx_len = 0U;
+                continue;
+            }
+            if(s_link.rx_len == (uint16_t)(CHAM_FRAME_OVERHEAD + data_len))
+            {
+                memcpy(s_link.reply, s_link.rx_buf, s_link.rx_len);
+                s_link.reply_len = s_link.rx_len;
+                s_link.rx_len = 0U;
+                complete = true;
+            }
+        }
+    }
+    taskEXIT_CRITICAL(&s_link.lock);
+
+    if(complete)
+    {
+        (void)xEventGroupSetBits(s_link.events, BIT_REPLY);
+    }
+}
+
+static bool cham_status_is_pairing_(esp_gatt_status_t status)
+{
+    return (status == ESP_GATT_INSUF_AUTHENTICATION) || (status == ESP_GATT_INSUF_ENCRYPTION) ||
+           (status == ESP_GATT_INSUF_AUTHORIZATION);
+}
+
+static void cham_gattc_cb_(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if,
+                           esp_ble_gattc_cb_param_t *p)
+{
+    if(!s_link_init || (p == NULL))
+    {
+        return;
+    }
+
+    switch(event)
+    {
+        case ESP_GATTC_CONNECT_EVT:
+            s_link.gattc_if = gattc_if;
+            s_link.conn_id = p->connect.conn_id;
+            break;
+
+        case ESP_GATTC_OPEN_EVT:
+            if(p->open.status != ESP_GATT_OK)
+            {
+                (void)xEventGroupSetBits(s_link.events, BIT_OPEN_FAILED);
+            }
+            break;
+
+        case ESP_GATTC_CFG_MTU_EVT:
+            if(p->cfg_mtu.status == ESP_GATT_OK)
+            {
+                s_link.mtu = p->cfg_mtu.mtu;
+            }
+            break;
+
+        case ESP_GATTC_SEARCH_RES_EVT:
+            if(cham_uuid128_eq_(&p->search_res.srvc_id.uuid, k_nus_service_uuid))
+            {
+                s_link.svc_start = p->search_res.start_handle;
+                s_link.svc_end = p->search_res.end_handle;
+            }
+            break;
+
+        case ESP_GATTC_SEARCH_CMPL_EVT:
+            if((p->search_cmpl.status == ESP_GATT_OK) && (s_link.svc_start != 0U))
+            {
+                esp_bt_uuid_t uuid = {.len = ESP_UUID_LEN_128};
+                esp_gattc_char_elem_t elem = {0};
+                uint16_t count = 1U;
+                memcpy(uuid.uuid.uuid128, k_nus_rx_uuid, 16U);
+                if((esp_ble_gattc_get_char_by_uuid(gattc_if, p->search_cmpl.conn_id,
+                                                   s_link.svc_start, s_link.svc_end,
+                                                   uuid, &elem, &count) == ESP_GATT_OK) &&
+                   (count > 0U))
+                {
+                    s_link.rx_handle = elem.char_handle;
+                }
+            }
+            if(s_link.rx_handle == 0U)
+            {
+                (void)xEventGroupSetBits(s_link.events, BIT_OPEN_FAILED);
+            }
+            break;
+
+        case ESP_GATTC_WRITE_DESCR_EVT:
+            /* The GATT client helper turns on notifications for the TX
+             * characteristic; once that lands the link is usable. */
+            if(p->write.status == ESP_GATT_OK)
+            {
+                if(s_link.rx_handle != 0U)
+                {
+                    s_link.ready = true;
+                    (void)xEventGroupSetBits(s_link.events, BIT_READY);
+                }
+            }
+            else if(cham_status_is_pairing_(p->write.status))
+            {
+                (void)xEventGroupSetBits(s_link.events, BIT_NEEDS_PAIRING);
+            }
+            else
+            {
+                (void)xEventGroupSetBits(s_link.events, BIT_OPEN_FAILED);
+            }
+            break;
+
+        case ESP_GATTC_WRITE_CHAR_EVT:
+            s_link.write_status = p->write.status;
+            if(cham_status_is_pairing_(p->write.status))
+            {
+                (void)xEventGroupSetBits(s_link.events, BIT_NEEDS_PAIRING);
+            }
+            (void)xEventGroupSetBits(s_link.events, BIT_WRITE_DONE);
+            break;
+
+        case ESP_GATTC_NOTIFY_EVT:
+            if(p->notify.handle != s_link.rx_handle)
+            {
+                cham_rx_bytes_(p->notify.value, p->notify.value_len);
+            }
+            break;
+
+        case ESP_GATTC_DISCONNECT_EVT:
+            s_link.ready = false;
+            (void)xEventGroupSetBits(s_link.events, BIT_DISCONNECTED);
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void cham_gap_cb_(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
+{
+    uint8_t *name;
+    uint8_t name_len = 0U;
+    const size_t prefix_len = sizeof(CHAM_NAME_PREFIX) - 1U;
+
+    if(!s_link_init || (param == NULL) || (event != ESP_GAP_BLE_SCAN_RESULT_EVT) ||
+       (param->scan_rst.search_evt != ESP_GAP_SEARCH_INQ_RES_EVT) || s_link.found)
+    {
+        return;
+    }
+
+    name = esp_ble_resolve_adv_data_by_type(param->scan_rst.ble_adv,
+                                            (uint16_t)(param->scan_rst.adv_data_len +
+                                                       param->scan_rst.scan_rsp_len),
+                                            ESP_BLE_AD_TYPE_NAME_CMPL, &name_len);
+    if(name == NULL)
+    {
+        name = esp_ble_resolve_adv_data_by_type(param->scan_rst.ble_adv,
+                                                (uint16_t)(param->scan_rst.adv_data_len +
+                                                           param->scan_rst.scan_rsp_len),
+                                                ESP_BLE_AD_TYPE_NAME_SHORT, &name_len);
+    }
+    if((name == NULL) || (name_len < prefix_len) ||
+       (memcmp(name, CHAM_NAME_PREFIX, prefix_len) != 0))
+    {
+        return;
+    }
+
+    /* The helper connects when it next hears this address. */
+    memcpy(s_link.bda, param->scan_rst.bda, sizeof(s_link.bda));
+    s_link.found = true;
+    poom_ble_gatt_client_set_remote_bda(s_link.bda);
+    (void)xEventGroupSetBits(s_link.events, BIT_FOUND);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Link management                                                           */
+/* ------------------------------------------------------------------------- */
+
+static void cham_stop_other_ble_users_(void)
+{
+    poom_ble_spam_app_stop();
+    poom_ble_tracker_stop();
+    (void)poom_ble_detector_stop();
+    (void)poom_ble_scan_stop();
+    (void)poom_ble_gatt_client_stop();
+}
+
+void chameleon_link_close(void)
+{
+    const poom_ble_gatt_client_event_cb_t empty_cb = {0};
+
+    if(!s_link_init || !s_link.started)
+    {
+        return;
+    }
+    poom_ble_gatt_client_set_callbacks(empty_cb);
+    (void)poom_ble_gatt_client_stop();
+    poom_ble_gatt_client_set_remote_bda(NULL);
+    s_link.started = false;
+    cham_link_reset_session_();
+}
+
+bool chameleon_link_is_connected(void)
+{
+    return s_link_init && s_link.started && s_link.ready;
+}
+
+const char *chameleon_link_fw_version(void)
+{
+    return s_link_init ? s_link.fw_version : "";
+}
+
+/** Waits for any of @p bits, polling for cancel. Returns the bits seen, 0 on timeout. */
+static EventBits_t cham_wait_(EventBits_t bits, uint32_t timeout_ms,
+                              chameleon_link_cancel_cb_t cancel, void *ctx, bool *cancelled)
+{
+    uint32_t waited = 0U;
+    *cancelled = false;
+
+    while(waited < timeout_ms)
+    {
+        const EventBits_t got = xEventGroupWaitBits(s_link.events, bits, pdFALSE, pdFALSE,
+                                                    pdMS_TO_TICKS(CHAM_POLL_MS));
+        if((got & bits) != 0U)
+        {
+            return got & bits;
+        }
+        if(cham_cancelled_(cancel, ctx))
+        {
+            *cancelled = true;
+            return 0U;
+        }
+        waited += CHAM_POLL_MS;
+    }
+    return 0U;
+}
+
+static chameleon_link_result_t cham_open_(chameleon_link_progress_cb_t progress,
+                                          chameleon_link_cancel_cb_t cancel, void *ctx)
+{
+    poom_ble_gatt_client_scan_params_t params;
+    poom_ble_gatt_client_event_cb_t cb = {0};
+    EventBits_t got;
+    bool cancelled = false;
+
+    if(chameleon_link_is_connected())
+    {
+        return CHAMELEON_LINK_OK;
+    }
+
+    chameleon_link_close();
+    cham_progress_(progress, ctx, "Starting Bluetooth", 0U, 4U);
+    cham_stop_other_ble_users_();
+    cham_link_reset_session_();
+
+    memset(&params, 0, sizeof(params));
+    params.remote_filter_service_uuid.len = ESP_UUID_LEN_128;
+    memcpy(params.remote_filter_service_uuid.uuid.uuid128, k_nus_service_uuid, 16U);
+    params.remote_filter_char_uuid.len = ESP_UUID_LEN_128;
+    memcpy(params.remote_filter_char_uuid.uuid.uuid128, k_nus_tx_uuid, 16U);
+    params.notify_descr_uuid = poom_ble_gatt_client_default_notify_descr_uuid();
+    params.ble_scan_params = poom_ble_gatt_client_default_scan_params();
+    params.ble_scan_params.scan_type = BLE_SCAN_TYPE_ACTIVE;
+
+    cb.handler_client_cb = cham_gattc_cb_;
+    cb.handler_gap_cb = cham_gap_cb_;
+
+    poom_ble_gatt_client_set_remote_device_name(NULL);
+    poom_ble_gatt_client_set_remote_bda(NULL);
+    poom_ble_gatt_client_set_bonding(false);
+    poom_ble_gatt_client_set_recon_mode(false);
+    poom_ble_gatt_client_set_scan_params(&params);
+    poom_ble_gatt_client_set_callbacks(cb);
+
+    if(poom_ble_gatt_client_start() != ESP_OK)
+    {
+        chameleon_link_close();
+        (void)poom_ble_gatt_client_stop();
+        return CHAMELEON_LINK_ERR_BT;
+    }
+    s_link.started = true;
+
+    cham_progress_(progress, ctx, "Looking for it", 1U, 4U);
+    got = cham_wait_(BIT_FOUND, CHAM_FIND_TIMEOUT_MS, cancel, ctx, &cancelled);
+    if(cancelled)
+    {
+        chameleon_link_close();
+        return CHAMELEON_LINK_CANCELLED;
+    }
+    if(got == 0U)
+    {
+        chameleon_link_close();
+        return CHAMELEON_LINK_ERR_NOT_FOUND;
+    }
+
+    cham_progress_(progress, ctx, "Connecting", 2U, 4U);
+    got = cham_wait_(BIT_READY | BIT_OPEN_FAILED | BIT_DISCONNECTED | BIT_NEEDS_PAIRING,
+                     CHAM_CONNECT_TIMEOUT_MS, cancel, ctx, &cancelled);
+    if(cancelled)
+    {
+        chameleon_link_close();
+        return CHAMELEON_LINK_CANCELLED;
+    }
+    if((got & BIT_NEEDS_PAIRING) != 0U)
+    {
+        chameleon_link_close();
+        return CHAMELEON_LINK_ERR_PAIRING;
+    }
+    if((got & BIT_READY) == 0U)
+    {
+        chameleon_link_close();
+        return CHAMELEON_LINK_ERR_CONNECT;
+    }
+    return CHAMELEON_LINK_OK;
+}
+
+/** Writes one frame in MTU-sized chunks, each acknowledged. */
+static chameleon_link_result_t cham_write_frame_(const uint8_t *frame, uint16_t len)
+{
+    const uint16_t chunk_max = (s_link.mtu > 3U) ? (uint16_t)(s_link.mtu - 3U) : 20U;
+    uint16_t off = 0U;
+
+    while(off < len)
+    {
+        const uint16_t n = (uint16_t)(((len - off) > chunk_max) ? chunk_max : (len - off));
+        EventBits_t got;
+
+        (void)xEventGroupClearBits(s_link.events, BIT_WRITE_DONE);
+        if(esp_ble_gattc_write_char(s_link.gattc_if, s_link.conn_id, s_link.rx_handle, n,
+                                    (uint8_t *)&frame[off], ESP_GATT_WRITE_TYPE_RSP,
+                                    ESP_GATT_AUTH_REQ_NONE) != ESP_OK)
+        {
+            return CHAMELEON_LINK_ERR_NO_REPLY;
+        }
+        got = xEventGroupWaitBits(s_link.events, BIT_WRITE_DONE | BIT_DISCONNECTED, pdFALSE,
+                                  pdFALSE, pdMS_TO_TICKS(CHAM_WRITE_TIMEOUT_MS));
+        if((got & BIT_DISCONNECTED) != 0U)
+        {
+            return CHAMELEON_LINK_ERR_CONNECT;
+        }
+        if((got & BIT_WRITE_DONE) == 0U)
+        {
+            return CHAMELEON_LINK_ERR_NO_REPLY;
+        }
+        if(s_link.write_status != ESP_GATT_OK)
+        {
+            return cham_status_is_pairing_(s_link.write_status) ? CHAMELEON_LINK_ERR_PAIRING :
+                                                                  CHAMELEON_LINK_ERR_NO_REPLY;
+        }
+        off = (uint16_t)(off + n);
+    }
+    return CHAMELEON_LINK_OK;
+}
+
+/**
+ * Sends one command and waits for its reply.
+ *
+ * @param[out] status    Status from the reply.
+ * @param[out] resp      Optional reply data buffer.
+ * @param      resp_max  Size of @p resp.
+ * @param[out] resp_len  Optional reply data length.
+ */
+static chameleon_link_result_t cham_cmd_(uint16_t cmd, const uint8_t *data, uint16_t len,
+                                         uint16_t *status, uint8_t *resp, uint16_t resp_max,
+                                         uint16_t *resp_len, uint32_t timeout_ms)
+{
+    uint8_t frame[CHAM_FRAME_OVERHEAD + CHAM_MAX_DATA];
+    chameleon_link_result_t r;
+    EventBits_t got;
+    uint16_t reply_cmd;
+    uint16_t reply_data_len;
+
+    if((len > CHAM_MAX_DATA) || !chameleon_link_is_connected())
+    {
+        return CHAMELEON_LINK_ERR_CONNECT;
+    }
+
+    frame[0] = CHAM_SOF;
+    frame[1] = cham_lrc_(frame, 1U);
+    frame[2] = (uint8_t)(cmd >> 8);
+    frame[3] = (uint8_t)cmd;
+    frame[4] = 0x00U;
+    frame[5] = 0x00U;
+    frame[6] = (uint8_t)(len >> 8);
+    frame[7] = (uint8_t)len;
+    frame[8] = cham_lrc_(&frame[2], 6U);
+    if(len > 0U)
+    {
+        memcpy(&frame[9], data, len);
+    }
+    frame[9U + len] = cham_lrc_(&frame[9], len);
+
+    taskENTER_CRITICAL(&s_link.lock);
+    s_link.rx_len = 0U;
+    s_link.reply_len = 0U;
+    taskEXIT_CRITICAL(&s_link.lock);
+    (void)xEventGroupClearBits(s_link.events, BIT_REPLY);
+
+    r = cham_write_frame_(frame, (uint16_t)(CHAM_FRAME_OVERHEAD + len));
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    for(;;)
+    {
+        got = xEventGroupWaitBits(s_link.events, BIT_REPLY | BIT_DISCONNECTED, pdTRUE, pdFALSE,
+                                  pdMS_TO_TICKS(timeout_ms));
+        if((got & BIT_DISCONNECTED) != 0U)
+        {
+            (void)xEventGroupSetBits(s_link.events, BIT_DISCONNECTED);
+            return CHAMELEON_LINK_ERR_CONNECT;
+        }
+        if((got & BIT_REPLY) == 0U)
+        {
+            return CHAMELEON_LINK_ERR_NO_REPLY;
+        }
+
+        taskENTER_CRITICAL(&s_link.lock);
+        memcpy(frame, s_link.reply, s_link.reply_len);
+        taskEXIT_CRITICAL(&s_link.lock);
+
+        reply_cmd = (uint16_t)(((uint16_t)frame[2] << 8) | frame[3]);
+        if(reply_cmd == cmd)
+        {
+            break; /* ignore anything that is not our reply */
+        }
+    }
+
+    reply_data_len = (uint16_t)(((uint16_t)frame[6] << 8) | frame[7]);
+    if(status != NULL)
+    {
+        *status = (uint16_t)(((uint16_t)frame[4] << 8) | frame[5]);
+    }
+    if(resp_len != NULL)
+    {
+        *resp_len = reply_data_len;
+    }
+    if((resp != NULL) && (resp_max > 0U))
+    {
+        memcpy(resp, &frame[9], (reply_data_len < resp_max) ? reply_data_len : resp_max);
+    }
+    return CHAMELEON_LINK_OK;
+}
+
+/** Sends a command that must answer SUCCESS (or HF_TAG_OK). */
+static chameleon_link_result_t cham_cmd_ok_(uint16_t cmd, const uint8_t *data, uint16_t len,
+                                            uint32_t timeout_ms)
+{
+    uint16_t status = 0U;
+    const chameleon_link_result_t r =
+        cham_cmd_(cmd, data, len, &status, NULL, 0U, NULL, timeout_ms);
+
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    if((status == CHAM_STATUS_SUCCESS) || (status == CHAM_STATUS_HF_TAG_OK))
+    {
+        return CHAMELEON_LINK_OK;
+    }
+    if((status == CHAM_STATUS_INVALID_CMD) || (status == CHAM_STATUS_NOT_IMPLEMENTED))
+    {
+        return CHAMELEON_LINK_ERR_OLD_FW;
+    }
+    printf("[W] [chameleon] cmd %u status 0x%02X\r\n", (unsigned)cmd, (unsigned)status);
+    return CHAMELEON_LINK_ERR_REFUSED;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Public API                                                                */
+/* ------------------------------------------------------------------------- */
+
+chameleon_link_result_t chameleon_link_send_amiibo(const char *abs_path,
+                                                   uint8_t slot,
+                                                   const char *nick,
+                                                   chameleon_link_progress_cb_t progress,
+                                                   chameleon_link_cancel_cb_t cancel,
+                                                   void *ctx)
+{
+    cham_dump_t *dump;
+    chameleon_link_result_t r;
+    uint8_t buf[2U + (CHAM_PAGES_PER_WRITE * NTAG215_PAGE_SIZE)];
+    uint8_t version[2] = {0};
+    uint16_t status = 0U;
+    uint16_t resp_len = 0U;
+    char line[24];
+
+    if((abs_path == NULL) || (slot >= CHAMELEON_LINK_SLOT_COUNT))
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+
+    dump = (cham_dump_t *)heap_caps_calloc(1U, sizeof(*dump), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(dump == NULL)
+    {
+        dump = (cham_dump_t *)calloc(1U, sizeof(*dump));
+    }
+    if(dump == NULL)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+    if(!cham_dump_load_(abs_path, dump))
+    {
+        free(dump);
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_dump_fix_amiibo_(dump);
+
+    r = cham_open_(progress, cancel, ctx);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        free(dump);
+        return r;
+    }
+
+    (void)snprintf(line, sizeof(line), "Setting up slot %u", (unsigned)(slot + 1U));
+    cham_progress_(progress, ctx, line, 3U, 4U);
+
+    /* Firmware version, for the result screen. */
+    r = cham_cmd_(CHAM_CMD_GET_APP_VERSION, NULL, 0U, &status, version, sizeof(version),
+                  &resp_len, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        goto done;
+    }
+    if((status == CHAM_STATUS_SUCCESS) && (resp_len >= 2U))
+    {
+        (void)snprintf(s_link.fw_version, sizeof(s_link.fw_version), "%u.%u",
+                       (unsigned)version[0], (unsigned)version[1]);
+    }
+
+    /* Emulator mode, then the chosen slot as an NTAG215 with fresh data. */
+    buf[0] = CHAM_MODE_TAG;
+    r = cham_cmd_ok_(CHAM_CMD_CHANGE_DEVICE_MODE, buf, 1U, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    buf[0] = slot;
+    r = cham_cmd_ok_(CHAM_CMD_SET_ACTIVE_SLOT, buf, 1U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    buf[0] = slot;
+    buf[1] = (uint8_t)(CHAM_TAG_TYPE_NTAG_215 >> 8);
+    buf[2] = (uint8_t)CHAM_TAG_TYPE_NTAG_215;
+    r = cham_cmd_ok_(CHAM_CMD_SET_SLOT_TAG_TYPE, buf, 3U, CHAM_REPLY_TIMEOUT_MS);
+    if(r == CHAMELEON_LINK_ERR_REFUSED)
+    {
+        r = CHAMELEON_LINK_ERR_OLD_FW; /* PAR_ERR here means NTAG215 is unknown */
+    }
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    r = cham_cmd_ok_(CHAM_CMD_SET_SLOT_DATA_DEFAULT, buf, 3U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    buf[0] = slot;
+    buf[1] = CHAM_SENSE_HF;
+    buf[2] = 1U;
+    r = cham_cmd_ok_(CHAM_CMD_SET_SLOT_ENABLE, buf, 3U, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    /* The slot must now report a full NTAG215. */
+    r = cham_cmd_(CHAM_CMD_MF0_GET_PAGE_COUNT, NULL, 0U, &status, buf, 1U, &resp_len,
+                  CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+    if(status == CHAM_STATUS_INVALID_CMD)
+    {
+        r = CHAMELEON_LINK_ERR_OLD_FW;
+        goto done;
+    }
+    if((status != CHAM_STATUS_SUCCESS) || (resp_len < 1U) || (buf[0] < NTAG215_PAGES))
+    {
+        printf("[W] [chameleon] page count status 0x%02X pages %u\r\n", (unsigned)status,
+               (unsigned)buf[0]);
+        r = CHAMELEON_LINK_ERR_REFUSED;
+        goto done;
+    }
+
+    /* Pages, 16 at a time. */
+    for(uint16_t page = 0U; page < NTAG215_PAGES; page = (uint16_t)(page + CHAM_PAGES_PER_WRITE))
+    {
+        const uint16_t count = (uint16_t)(((NTAG215_PAGES - page) > CHAM_PAGES_PER_WRITE) ?
+                                          CHAM_PAGES_PER_WRITE : (NTAG215_PAGES - page));
+        if(cham_cancelled_(cancel, ctx))
+        {
+            r = CHAMELEON_LINK_CANCELLED;
+            goto done;
+        }
+        (void)snprintf(line, sizeof(line), "Writing %u%%",
+                       (unsigned)((page * 100U) / NTAG215_PAGES));
+        cham_progress_(progress, ctx, line, 3U, 4U);
+
+        buf[0] = (uint8_t)page;
+        buf[1] = (uint8_t)count;
+        memcpy(&buf[2], dump->pages[page], (size_t)count * NTAG215_PAGE_SIZE);
+        r = cham_cmd_ok_(CHAM_CMD_MF0_WRITE_PAGES, buf,
+                         (uint16_t)(2U + (count * NTAG215_PAGE_SIZE)), CHAM_REPLY_TIMEOUT_MS);
+        if(r != CHAMELEON_LINK_OK) goto done;
+    }
+
+    /* UID / ATQA 0x0044 / SAK 0x00, no ATS: fixed for every NTAG215. */
+    buf[0] = 7U;
+    memcpy(&buf[1], dump->uid, 7U);
+    buf[8] = 0x44U;
+    buf[9] = 0x00U;
+    buf[10] = 0x00U;
+    buf[11] = 0U;
+    r = cham_cmd_ok_(CHAM_CMD_HF14A_SET_ANTI_COLL, buf, 12U, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    r = cham_cmd_ok_(CHAM_CMD_MF0_SET_VERSION, dump->version, NTAG_VERSION_SIZE,
+                     CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK) goto done;
+
+    if(dump->signature_set)
+    {
+        r = cham_cmd_ok_(CHAM_CMD_MF0_SET_SIGNATURE, dump->signature, NTAG_SIG_SIZE,
+                         CHAM_REPLY_TIMEOUT_MS);
+        if(r != CHAMELEON_LINK_OK) goto done;
+    }
+
+    if((nick != NULL) && (nick[0] != '\0'))
+    {
+        uint8_t nick_buf[2U + CHAM_NICK_MAX];
+        size_t n = strlen(nick);
+        if(n > CHAM_NICK_MAX)
+        {
+            n = CHAM_NICK_MAX;
+            /* Do not cut a UTF-8 character in half. */
+            while((n > 0U) && (((uint8_t)nick[n] & 0xC0U) == 0x80U))
+            {
+                n--;
+            }
+        }
+        nick_buf[0] = slot;
+        nick_buf[1] = CHAM_SENSE_HF;
+        memcpy(&nick_buf[2], nick, n);
+        /* A nickname is a nicety: carry on if it is refused. */
+        (void)cham_cmd_ok_(CHAM_CMD_SET_SLOT_TAG_NICK, nick_buf, (uint16_t)(2U + n),
+                           CHAM_SAVE_REPLY_TIMEOUT_MS);
+    }
+
+    cham_progress_(progress, ctx, "Saving", 4U, 4U);
+    r = cham_cmd_ok_(CHAM_CMD_SLOT_DATA_CONFIG_SAVE, NULL, 0U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+
+done:
+    free(dump);
+    if((r == CHAMELEON_LINK_ERR_CONNECT) || (r == CHAMELEON_LINK_ERR_NO_REPLY) ||
+       (r == CHAMELEON_LINK_ERR_PAIRING))
+    {
+        /* Start clean next time. */
+        chameleon_link_close();
+    }
+    return r;
+}
+
+void chameleon_link_result_text(chameleon_link_result_t result, const char **line1, const char **line2)
+{
+    const char *a = "Error";
+    const char *b = "";
+
+    switch(result)
+    {
+        case CHAMELEON_LINK_OK:            a = "Sent!";            b = "Tap the Chameleon"; break;
+        case CHAMELEON_LINK_CANCELLED:     a = "Cancelled";        b = ""; break;
+        case CHAMELEON_LINK_ERR_FILE:      a = "Not an NTAG215";   b = "Check the file"; break;
+        case CHAMELEON_LINK_ERR_NO_MEM:    a = "Out of memory";    b = ""; break;
+        case CHAMELEON_LINK_ERR_BT:        a = "Bluetooth failed"; b = "Restart POOM"; break;
+        case CHAMELEON_LINK_ERR_NOT_FOUND: a = "No Chameleon";     b = "Press its button"; break;
+        case CHAMELEON_LINK_ERR_CONNECT:   a = "Connect failed";   b = "Close phone app"; break;
+        case CHAMELEON_LINK_ERR_PAIRING:   a = "Pairing is on";    b = "Turn it off in app"; break;
+        case CHAMELEON_LINK_ERR_NO_REPLY:  a = "No reply";         b = "Try again"; break;
+        case CHAMELEON_LINK_ERR_OLD_FW:    a = "Old firmware";     b = "Update Chameleon"; break;
+        case CHAMELEON_LINK_ERR_REFUSED:   a = "Chameleon refused"; b = "See serial log"; break;
+        default: break;
+    }
+    if(line1 != NULL) *line1 = a;
+    if(line2 != NULL) *line2 = b;
+}
