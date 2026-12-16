@@ -75,38 +75,39 @@ void poom_wifi_profile_store_load(poom_wifi_profile_t *arr, uint16_t cap,
 
 /**
  * @brief Adds a new profile or overwrites the existing one with the same SSID,
- *        then persists the whole set. A new profile is saved to internal
- *        memory; an existing one keeps its current location.
+ *        stores it at @p location, then persists the whole set.
  *
- * @param[in,out] arr   Caller's profile array.
- * @param[in,out] count Current profile count; incremented on a new add.
- * @param[in]     cap   Capacity of @p arr in entries.
- * @param[in]     ssid  SSID to add/update (NUL-terminated).
- * @param[in]     pass  Password (NULL or "" for open networks).
- * @return ESP_OK on success, ESP_ERR_NO_MEM when full, else a persistence error.
+ * The user picks the location every time a profile is saved: ask with the
+ * shared poom_wifi_save_where dialog (poom_wifi_save_where.h) first, so every
+ * app that saves a profile shows the same choice and warnings.
+ *
+ * @param[in,out] arr      Caller's profile array.
+ * @param[in,out] count    Current profile count; incremented on a new add.
+ * @param[in]     cap      Capacity of @p arr in entries.
+ * @param[in]     ssid     SSID to add/update (NUL-terminated).
+ * @param[in]     pass     Password (NULL or "" for open networks).
+ * @param[in]     location poom_wifi_profile_loc_t chosen by the user.
+ * @return ESP_OK on success, ESP_ERR_NO_MEM when full,
+ *         ESP_ERR_INVALID_STATE when an SD write failed (the affected
+ *         profiles were kept in internal memory instead, so nothing is lost),
+ *         else a persistence error.
  */
 esp_err_t poom_wifi_profile_store_add_or_update(poom_wifi_profile_t *arr,
                                                 uint16_t *count, uint16_t cap,
                                                 const char *ssid,
-                                                const char *pass);
+                                                const char *pass,
+                                                uint8_t location);
 
 /**
- * @brief Like poom_wifi_profile_store_add_or_update(), but also sets where the
- *        profile is stored (poom_wifi_profile_loc_t).
- *
- * @return As above. ESP_ERR_INVALID_STATE when an SD write failed: the
- *         affected profiles were kept in internal memory instead, so nothing
- *         is lost.
+ * @brief Returns where the profile for @p ssid is stored now, or internal
+ *        memory when it is not saved yet (the dialog's default choice).
  */
-esp_err_t poom_wifi_profile_store_add_or_update_at(poom_wifi_profile_t *arr,
-                                                   uint16_t *count, uint16_t cap,
-                                                   const char *ssid,
-                                                   const char *pass,
-                                                   uint8_t location);
+uint8_t poom_wifi_profile_store_location_of(const poom_wifi_profile_t *arr,
+                                            uint16_t count, const char *ssid);
 
 /**
  * @brief Moves the profile at @p slot to internal memory or the SD card and
- *        persists. Same return values as poom_wifi_profile_store_add_or_update_at().
+ *        persists. Same return values as poom_wifi_profile_store_add_or_update().
  */
 esp_err_t poom_wifi_profile_store_set_location(poom_wifi_profile_t *arr,
                                                uint16_t *count, uint16_t cap,

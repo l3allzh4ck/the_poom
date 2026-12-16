@@ -457,11 +457,11 @@ void poom_wifi_profile_store_load(poom_wifi_profile_t *arr, uint16_t cap,
     *out_count = loaded;
 }
 
-esp_err_t poom_wifi_profile_store_add_or_update_at(poom_wifi_profile_t *arr,
-                                                   uint16_t *count, uint16_t cap,
-                                                   const char *ssid,
-                                                   const char *pass,
-                                                   uint8_t location)
+esp_err_t poom_wifi_profile_store_add_or_update(poom_wifi_profile_t *arr,
+                                                uint16_t *count, uint16_t cap,
+                                                const char *ssid,
+                                                const char *pass,
+                                                uint8_t location)
 {
     int found;
 
@@ -492,21 +492,18 @@ esp_err_t poom_wifi_profile_store_add_or_update_at(poom_wifi_profile_t *arr,
     return profile_save_all_(arr, count, cap);
 }
 
-esp_err_t poom_wifi_profile_store_add_or_update(poom_wifi_profile_t *arr,
-                                                uint16_t *count, uint16_t cap,
-                                                const char *ssid,
-                                                const char *pass)
+uint8_t poom_wifi_profile_store_location_of(const poom_wifi_profile_t *arr,
+                                            uint16_t count, const char *ssid)
 {
     int found;
 
-    if ((arr == NULL) || (count == NULL) || (ssid == NULL) || (cap == 0U))
+    if ((arr == NULL) || (ssid == NULL))
     {
-        return ESP_ERR_INVALID_ARG;
+        return (uint8_t)POOM_WIFI_PROFILE_LOC_INTERNAL;
     }
-    found = profile_find_(arr, *count, ssid);
-    return poom_wifi_profile_store_add_or_update_at(
-        arr, count, cap, ssid, pass,
-        (found >= 0) ? arr[found].location : (uint8_t)POOM_WIFI_PROFILE_LOC_INTERNAL);
+    found = profile_find_(arr, count, ssid);
+    return (found >= 0) ? profile_loc_(arr[found].location)
+                        : (uint8_t)POOM_WIFI_PROFILE_LOC_INTERNAL;
 }
 
 esp_err_t poom_wifi_profile_store_set_location(poom_wifi_profile_t *arr,

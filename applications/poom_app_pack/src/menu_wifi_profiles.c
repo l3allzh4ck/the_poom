@@ -27,6 +27,7 @@
 #include "poom_wifi_ctrl.h"
 #include "poom_wifi_scanner.h"
 #include "poom_wifi_profile_store.h"
+#include "poom_wifi_save_where.h"
 #include "poom_ui_keyboard.h"
 #include "poom_sbus.h"
 
@@ -87,8 +88,7 @@ typedef enum
     WIFI_PROF_SCR_CONNECTING,
     WIFI_PROF_SCR_DELETE_CONFIRM,
     WIFI_PROF_SCR_INFO,
-    WIFI_PROF_SCR_SAVE_WHERE,     /* internal memory or SD card */
-    WIFI_PROF_SCR_SD_WARN,        /* plain-text warning before saving to SD */
+    WIFI_PROF_SCR_SAVE_WHERE,     /* shared internal-or-SD dialog */
     WIFI_PROF_SCR_MOVE_CONFIRM,   /* move a saved profile to the other place */
 } wifi_prof_state_t;
 
@@ -137,7 +137,7 @@ static uint16_t s_scan_window_start = 0U;
 static uint32_t s_connect_start_ms = 0U;
 static uint32_t s_info_until_ms = 0U;
 static wifi_prof_state_t s_info_next = WIFI_PROF_SCR_LIST; /* screen after an info */
-static uint8_t s_save_where_sel = 0U;   /* 0 = internal, 1 = SD card */
+static poom_wifi_save_where_t s_save_where; /* shared save-location dialog */
 static volatile bool s_scan_cancel_requested = false;
 
 static esp_err_t wifi_prof_exit_(void);
@@ -195,7 +195,7 @@ static void wifi_prof_load_all_(void)
 
 static esp_err_t wifi_prof_save_at_(const char *ssid, const char *pass, uint8_t location)
 {
-    return poom_wifi_profile_store_add_or_update_at(s_profiles, &s_profile_count,
+    return poom_wifi_profile_store_add_or_update(s_profiles, &s_profile_count,
                                                     WIFI_PROF_MAX, ssid, pass, location);
 }
 
@@ -510,42 +510,7 @@ static void wifi_prof_draw_(void)
             return;
 
         case WIFI_PROF_SCR_SAVE_WHERE:
-            wifi_prof_header_("SAVE PROFILE TO");
-            poom_arduboy_set_cursor(2, 14);
-            (void)poom_arduboy_print(F(" INTERNAL MEMORY"));
-            poom_arduboy_set_cursor(2, 24);
-            (void)poom_arduboy_print(F(" SD CARD"));
-            poom_arduboy_fill_rect(0, (s_save_where_sel == 0U) ? 13 : 23, ARDUBOY_WIDTH, 9, INVERT);
-            if(s_save_where_sel == 0U)
-            {
-                poom_arduboy_set_cursor(0, 36);
-                (void)poom_arduboy_print(F("Stays on this POOM,"));
-                poom_arduboy_set_cursor(0, 45);
-                (void)poom_arduboy_print(F("wiped by full flash."));
-            }
-            else
-            {
-                poom_arduboy_set_cursor(0, 36);
-                (void)poom_arduboy_print(F("Kept across flashes"));
-                poom_arduboy_set_cursor(0, 45);
-                (void)poom_arduboy_print(F("Not secure: see next"));
-            }
-            wifi_prof_footer_("A:SAVE", "B:BACK");
-            poom_arduboy_display();
-            return;
-
-        case WIFI_PROF_SCR_SD_WARN:
-            wifi_prof_header_("SD CARD WARNING");
-            poom_arduboy_set_cursor(0, 14);
-            (void)poom_arduboy_print(F("Password is saved as"));
-            poom_arduboy_set_cursor(0, 23);
-            (void)poom_arduboy_print(F("plain text on the SD"));
-            poom_arduboy_set_cursor(0, 32);
-            (void)poom_arduboy_print(F("card. Anyone with the"));
-            poom_arduboy_set_cursor(0, 41);
-            (void)poom_arduboy_print(F("card can read it."));
-            wifi_prof_footer_("A:SAVE", "B:BACK");
-            poom_arduboy_display();
+            poom_wifi_save_where_draw(&s_save_where);
             return;
 
         case WIFI_PROF_SCR_MOVE_CONFIRM:
@@ -722,33 +687,21 @@ static void wifi_prof_save_new_and_connect_(uint8_t location)
     }
 }
 
-/* Info shown on top of the current screen, returning to it afterwards. */
-static void wifi_prof_info_then_(const char *text, wifi_prof_state_t next)
-{
-    wifi_prof_begin_info_(text);
-    s_info_next = next;
-}
-
 static void wifi_prof_handle_save_where_(uint8_t button)
 {
-    if((button == BTN_UP) || (button == BTN_DOWN))
+    switch(poom_wifi_save_where_button(&s_save_where, button))
     {
-        s_save_where_sel = (s_save_where_sel == 0U) ? 1U : 0U;
-    }
-    else if((button == BTN_A) || (button == BTN_RIGHT))
-    {
-        if(s_save_where_sel == 0U)
-        {
+        case POOM_WIFI_SAVE_WHERE_INTERNAL:
             wifi_prof_save_new_and_connect_((uint8_t)POOM_WIFI_PROFILE_LOC_INTERNAL);
-        }
-        else if(!poom_wifi_profile_store_sd_ready())
-        {
-            wifi_prof_info_then_("No SD card found", WIFI_PROF_SCR_SAVE_WHERE);
-        }
-        else
-        {
-            s_state = WIFI_PROF_SCR_SD_WARN;
-        }
+            break;
+        case POOM_WIFI_SAVE_WHERE_SD:
+            wifi_prof_save_new_and_connect_((uint8_t)POOM_WIFI_PROFILE_LOC_SD);
+            break;
+        case POOM_WIFI_SAVE_WHERE_CANCEL:
+            s_state = WIFI_PROF_SCR_EDIT_PASSWORD; /* password is kept */
+            break;
+        default:
+            break;
     }
 }
 
@@ -838,10 +791,7 @@ static void wifi_prof_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                 s_state = WIFI_PROF_SCR_LIST;
                 break;
             case WIFI_PROF_SCR_SAVE_WHERE:
-                s_state = WIFI_PROF_SCR_EDIT_PASSWORD; /* password is kept */
-                break;
-            case WIFI_PROF_SCR_SD_WARN:
-                s_state = WIFI_PROF_SCR_SAVE_WHERE;
+                wifi_prof_handle_save_where_(ev.button);
                 break;
             default:
                 break;
@@ -894,7 +844,10 @@ static void wifi_prof_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             if((action == POOM_UI_KEYBOARD_ACTION_ACCEPT) && !s_connect_request_pending)
             {
                 /* Ask where to save the profile; it is saved, then connected. */
-                s_save_where_sel = 0U;
+                poom_wifi_save_where_begin(
+                    &s_save_where,
+                    poom_wifi_profile_store_location_of(s_profiles, s_profile_count, s_edit_ssid),
+                    "B:BACK");
                 s_state = WIFI_PROF_SCR_SAVE_WHERE;
             }
             break;
@@ -902,13 +855,6 @@ static void wifi_prof_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
         case WIFI_PROF_SCR_SAVE_WHERE:
             wifi_prof_handle_save_where_(ev.button);
-            break;
-
-        case WIFI_PROF_SCR_SD_WARN:
-            if(ev.button == BTN_A)
-            {
-                wifi_prof_save_new_and_connect_((uint8_t)POOM_WIFI_PROFILE_LOC_SD);
-            }
             break;
 
         case WIFI_PROF_SCR_MOVE_CONFIRM:
