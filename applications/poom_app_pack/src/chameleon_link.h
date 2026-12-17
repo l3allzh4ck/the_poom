@@ -187,6 +187,22 @@ chameleon_link_result_t chameleon_link_read_slots(chameleon_slot_info_t *slots,
 void chameleon_link_slot_label(const chameleon_slot_info_t *slot, char *out, size_t out_len);
 
 /**
+ * @brief Reads the Chameleon's battery level. Connects if needed; leaves the
+ *        link up. Returns CHAMELEON_LINK_ERR_REFUSED on firmware without the
+ *        battery command.
+ *
+ * @param out_pct Charge percentage 0..100, may be NULL.
+ * @param out_mv  Battery voltage in millivolts, may be NULL.
+ */
+chameleon_link_result_t chameleon_link_battery(uint8_t *out_pct, uint16_t *out_mv);
+
+/**
+ * @brief Makes @p slot (0..7) the Chameleon's active slot and saves it, so the
+ *        change survives a power cycle. Connects if needed.
+ */
+chameleon_link_result_t chameleon_link_set_active_slot(uint8_t slot);
+
+/**
  * @brief Reads one Chameleon slot back and saves it to the SD card.
  *
  * The slot's emulated NTAG/Ultralight data is pulled over Bluetooth and written

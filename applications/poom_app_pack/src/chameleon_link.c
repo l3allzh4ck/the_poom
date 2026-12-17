@@ -57,6 +57,7 @@
 #define CHAM_CMD_GET_SLOT_TAG_NICK      (1008U)
 #define CHAM_CMD_GET_ACTIVE_SLOT        (1018U)
 #define CHAM_CMD_GET_ENABLED_SLOTS      (1023U)
+#define CHAM_CMD_GET_BATTERY_INFO       (1025U)
 
 /* Chameleon tag_specific_type_t values (tag_base_type.h). */
 #define CHAM_TT_NONE                    (0U)
@@ -1718,6 +1719,81 @@ chameleon_link_result_t chameleon_link_read_slots(chameleon_slot_info_t *slots,
             cham_read_nick_(i, CHAM_SENSE_LF, slots[i].nick, sizeof(slots[i].nick));
         }
     }
+    return CHAMELEON_LINK_OK;
+}
+
+chameleon_link_result_t chameleon_link_battery(uint8_t *out_pct, uint16_t *out_mv)
+{
+    uint8_t resp[8];
+    uint16_t status = 0U;
+    uint16_t rlen = 0U;
+    chameleon_link_result_t r;
+
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+    r = cham_open_(NULL, NULL, NULL);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    r = cham_cmd_(CHAM_CMD_GET_BATTERY_INFO, NULL, 0U, &status, resp, sizeof(resp), &rlen,
+                  CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    if(status != CHAM_STATUS_SUCCESS)
+    {
+        return CHAMELEON_LINK_ERR_REFUSED;
+    }
+    /* Reply is 2 bytes voltage (mV, big-endian) then 1 byte percentage. */
+    if(rlen < 3U)
+    {
+        return CHAMELEON_LINK_ERR_REFUSED;
+    }
+    if(out_mv != NULL)
+    {
+        *out_mv = (uint16_t)(((uint16_t)resp[0] << 8) | (uint16_t)resp[1]);
+    }
+    if(out_pct != NULL)
+    {
+        *out_pct = (resp[2] > 100U) ? 100U : resp[2];
+    }
+    return CHAMELEON_LINK_OK;
+}
+
+chameleon_link_result_t chameleon_link_set_active_slot(uint8_t slot)
+{
+    uint8_t buf[1];
+    chameleon_link_result_t r;
+
+    if(slot >= CHAMELEON_LINK_SLOT_COUNT)
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+    r = cham_open_(NULL, NULL, NULL);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    buf[0] = slot;
+    r = cham_cmd_ok_(CHAM_CMD_SET_ACTIVE_SLOT, buf, 1U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    /* Persist so the change survives a power cycle. */
+    (void)cham_cmd_ok_(CHAM_CMD_SLOT_DATA_CONFIG_SAVE, NULL, 0U, CHAM_SAVE_REPLY_TIMEOUT_MS);
     return CHAMELEON_LINK_OK;
 }
 
