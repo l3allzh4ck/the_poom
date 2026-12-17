@@ -8387,22 +8387,41 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
     if(s_state == MENU_NFC_STATE_CHAM_MENU)
     {
-        if((ev.button == BTN_UP) && (s_cham_menu_sel > 0U))
+        if(ev.button == BTN_UP)
         {
             if(s_cham_reordering)
             {
-                /* Carry the picked entry up with the cursor. */
-                cham_order_swap_(s_cham_menu_sel, (uint8_t)(s_cham_menu_sel - 1U));
+                /* Carry the picked entry up; no wrap past the top row. */
+                if(s_cham_menu_sel > 0U)
+                {
+                    cham_order_swap_(s_cham_menu_sel, (uint8_t)(s_cham_menu_sel - 1U));
+                    s_cham_menu_sel--;
+                }
             }
-            s_cham_menu_sel--;
+            else
+            {
+                /* Wrap top -> bottom, like the main menu. */
+                s_cham_menu_sel = (s_cham_menu_sel == 0U)
+                                      ? (uint8_t)(CHAM_MENU_COUNT - 1U)
+                                      : (uint8_t)(s_cham_menu_sel - 1U);
+            }
         }
-        else if((ev.button == BTN_DOWN) && (s_cham_menu_sel + 1U < CHAM_MENU_COUNT))
+        else if(ev.button == BTN_DOWN)
         {
             if(s_cham_reordering)
             {
-                cham_order_swap_(s_cham_menu_sel, (uint8_t)(s_cham_menu_sel + 1U));
+                /* Carry the picked entry down; no wrap past the last row. */
+                if(s_cham_menu_sel + 1U < CHAM_MENU_COUNT)
+                {
+                    cham_order_swap_(s_cham_menu_sel, (uint8_t)(s_cham_menu_sel + 1U));
+                    s_cham_menu_sel++;
+                }
             }
-            s_cham_menu_sel++;
+            else
+            {
+                /* Wrap bottom -> top. */
+                s_cham_menu_sel = (uint8_t)((s_cham_menu_sel + 1U) % CHAM_MENU_COUNT);
+            }
         }
         else if((ev.button == BTN_RIGHT) && !s_cham_reordering)
         {
