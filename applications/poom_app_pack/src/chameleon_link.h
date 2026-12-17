@@ -76,6 +76,19 @@ typedef struct
 } chameleon_slot_info_t;
 
 /**
+ * @brief What a remote scan read off a card, for the "SCANNED" summary screen.
+ */
+typedef struct
+{
+    uint8_t  uid[10];     /**< Card UID bytes (as read) */
+    uint8_t  uid_len;     /**< UID length, 0 if unknown */
+    uint16_t pages;       /**< Pages read back */
+    uint16_t bytes;       /**< pages x 4 */
+    bool     is_amiibo;   /**< Looks like a Nintendo Amiibo (NTAG215 + amiibo CC) */
+    char     type[12];    /**< Chip type text, e.g. "NTAG215" */
+} chameleon_scan_info_t;
+
+/**
  * @brief Progress callback: a short line for the screen plus step/total.
  */
 typedef void (*chameleon_link_progress_cb_t)(const char *line, uint8_t step, uint8_t total, void *ctx);
@@ -206,16 +219,22 @@ chameleon_link_result_t chameleon_link_read_slot(uint8_t slot,
  * or CHAMELEON_LINK_ERR_UNSUPPORTED for a card type this build can't save yet.
  * The Chameleon is put back into emulator mode before returning.
  *
- * @param rel_dir      SD folder from the card root, e.g. "/nfc".
- * @param[out] out_rel Filled with the saved path, may be NULL.
- * @param out_rel_len  Size of @p out_rel.
- * @param progress     Optional progress callback.
- * @param cancel       Optional cancel poll.
- * @param ctx          Passed to both callbacks.
+ * The read is retried continuously until a card is presented or the cancel
+ * callback returns true, so the reader stays open rather than giving up after
+ * one attempt.
+ *
+ * @param rel_dir       SD folder from the card root, e.g. "/nfc".
+ * @param[out] out_rel  Filled with the saved path, may be NULL.
+ * @param out_rel_len   Size of @p out_rel.
+ * @param[out] out_info Filled with a summary of the card read, may be NULL.
+ * @param progress      Optional progress callback.
+ * @param cancel        Optional cancel poll.
+ * @param ctx           Passed to both callbacks.
  */
 chameleon_link_result_t chameleon_link_remote_scan(const char *rel_dir,
                                                    char *out_rel,
                                                    size_t out_rel_len,
+                                                   chameleon_scan_info_t *out_info,
                                                    chameleon_link_progress_cb_t progress,
                                                    chameleon_link_cancel_cb_t cancel,
                                                    void *ctx);

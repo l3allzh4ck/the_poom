@@ -2021,6 +2021,7 @@ static uint16_t cham_t2t_pages_from_cc_(const uint8_t page3[4])
 chameleon_link_result_t chameleon_link_remote_scan(const char *rel_dir,
                                                    char *out_rel,
                                                    size_t out_rel_len,
+                                                   chameleon_scan_info_t *out_info,
                                                    chameleon_link_progress_cb_t progress,
                                                    chameleon_link_cancel_cb_t cancel,
                                                    void *ctx)
@@ -2060,23 +2061,55 @@ chameleon_link_result_t chameleon_link_remote_scan(const char *rel_dir,
         goto restore;
     }
 
-    cham_progress_(progress, ctx, "Hold card to it", 1U, 3U);
-    r = cham_cmd_(CHAM_CMD_HF14A_SCAN, NULL, 0U, &status, resp, sizeof(resp), &rlen,
-                  CHAM_REPLY_TIMEOUT_MS);
-    if(r != CHAMELEON_LINK_OK)
+    /*
+     * Keep asking the reader for a card until one is presented or the user
+     * cancels (B). A single scan gives up almost instantly when nothing is on
+     * the reader, which read as "it stopped scanning too quickly" - so loop,
+     * polling the cancel flag between tries, and stay in reader mode. A real
+     * transport error (link dropped) still bails out.
+     */
+    uid_len = 0U;
+    for(;;)
     {
-        goto restore;
-    }
-    if((status != CHAM_STATUS_HF_TAG_OK) || (rlen < 1U))
-    {
-        r = CHAMELEON_LINK_ERR_NO_CARD;
-        goto restore;
-    }
-    uid_len = resp[0];
-    if((uid_len == 0U) || (uid_len > 10U) || (rlen < (uint16_t)(1U + uid_len + 3U)))
-    {
-        r = CHAMELEON_LINK_ERR_NO_CARD;
-        goto restore;
+        if(cham_cancelled_(cancel, ctx))
+        {
+            r = CHAMELEON_LINK_CANCELLED;
+            goto restore;
+        }
+
+        cham_progress_(progress, ctx, "Hold card - B cancel", 1U, 3U);
+
+        r = cham_cmd_(CHAM_CMD_HF14A_SCAN, NULL, 0U, &status, resp, sizeof(resp),
+                      &rlen, CHAM_REPLY_TIMEOUT_MS);
+        if(r != CHAMELEON_LINK_OK)
+        {
+            goto restore;   /* link/transport error - stop, don't spin */
+        }
+
+        if((status == CHAM_STATUS_HF_TAG_OK) && (rlen >= 1U))
+        {
+            uid_len = resp[0];
+            if((uid_len != 0U) && (uid_len <= 10U) &&
+               (rlen >= (uint16_t)(1U + uid_len + 3U)))
+            {
+                break;   /* got a usable tag */
+            }
+            uid_len = 0U;
+        }
+
+        /* nothing usable yet: wait briefly (polling cancel) and try again */
+        {
+            uint32_t waited;
+            for(waited = 0U; waited < 300U; waited += 60U)
+            {
+                if(cham_cancelled_(cancel, ctx))
+                {
+                    r = CHAMELEON_LINK_CANCELLED;
+                    goto restore;
+                }
+                vTaskDelay(pdMS_TO_TICKS(60));
+            }
+        }
     }
 
     dump = (poom_nfc_dump_t *)heap_caps_calloc(1U, sizeof(*dump), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -2205,6 +2238,29 @@ chameleon_link_result_t chameleon_link_remote_scan(const char *rel_dir,
                 }
             }
         }
+    }
+
+    /* Summarise the card for the SCANNED screen before we hand the radio back:
+     * chip type from the page count, the UID, the size, and whether the CC +
+     * size look like a Nintendo Amiibo (NTAG215). */
+    if(out_info != NULL)
+    {
+        static const uint8_t amiibo_cc[4] = {0xE1U, 0x10U, 0x3EU, 0x00U};
+        const char *tname;
+        (void)memset(out_info, 0, sizeof(*out_info));
+        out_info->uid_len = (uid_len > (uint8_t)sizeof(out_info->uid))
+                                ? (uint8_t)sizeof(out_info->uid)
+                                : uid_len;
+        (void)memcpy(out_info->uid, &resp[1], out_info->uid_len);
+        out_info->pages = total_pages;
+        out_info->bytes = (uint16_t)(total_pages * NTAG215_PAGE_SIZE);
+        out_info->is_amiibo = (total_pages == NTAG215_PAGES) &&
+                              (memcmp(dump->pages[3], amiibo_cc, 4U) == 0);
+        if(total_pages == NTAG213_PAGES)      tname = "NTAG213";
+        else if(total_pages == NTAG215_PAGES) tname = "NTAG215";
+        else if(total_pages == NTAG216_PAGES) tname = "NTAG216";
+        else                                  tname = "Ultralight";
+        (void)snprintf(out_info->type, sizeof(out_info->type), "%s", tname);
     }
 
     cham_progress_(progress, ctx, "Saving", 3U, 3U);

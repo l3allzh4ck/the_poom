@@ -376,6 +376,8 @@ static bool s_cham_top_level = false;
 static bool s_cham_send_active = false;
 /* Path (from the SD root, e.g. "/nfc/Scan1.nfc") of the last remote-scanned tag. */
 static char s_cham_scan_path[96] = "";
+/* Summary of the last remote-scanned card, for the SCANNED screen. */
+static chameleon_scan_info_t s_cham_scan_info = {0};
 
 /* Amiibo UI memory exists only while this submenu is open. */
 EXT_RAM_BSS_ATTR static menu_nfc_amiibo_ctx_t* s_amiibo = NULL;
@@ -2512,8 +2514,9 @@ static void menu_nfc_cham_remote_scan_run_(void)
     poom_nfc_emulator_stop();
     s_cham_link_used = true;
     s_cham_scan_path[0] = '\0';
+    (void)memset(&s_cham_scan_info, 0, sizeof(s_cham_scan_info));
     result = chameleon_link_remote_scan(MENU_NFC_TAGS_DIR, s_cham_scan_path,
-                                        sizeof(s_cham_scan_path),
+                                        sizeof(s_cham_scan_path), &s_cham_scan_info,
                                         menu_nfc_cham_scan_progress_, menu_nfc_cham_cancel_, NULL);
     s_menu_nfc_scan_cancel_requested = false;
 
@@ -2700,18 +2703,61 @@ static void menu_nfc_draw_cham_scan_result_(void)
         }
     }
 
-    poom_arduboy_set_cursor(4, 14);
-    (void)poom_arduboy_print(F("Read a tag (NTAG)"));
-    (void)snprintf(line, sizeof(line), "%.20s", (name[0] != '\0') ? name : "tag");
-    poom_arduboy_set_cursor(4, 26);
+    /* Row 1: chip type, flagged as a likely Amiibo when it looks like one. */
+    if(s_cham_scan_info.is_amiibo)
+    {
+        (void)snprintf(line, sizeof(line), "%.11s  AMIIBO?",
+                       (s_cham_scan_info.type[0] != '\0') ? s_cham_scan_info.type : "Type 2");
+    }
+    else
+    {
+        (void)snprintf(line, sizeof(line), "%.20s",
+                       (s_cham_scan_info.type[0] != '\0') ? s_cham_scan_info.type : "Type 2 tag");
+    }
+    poom_arduboy_set_cursor(4, 13);
     (void)poom_arduboy_print(line);
-    poom_arduboy_set_cursor(4, 38);
-    (void)poom_arduboy_print(F("Now on SD /nfc"));
+
+    /* Row 2: UID (first few bytes, enough to fit the line). */
+    if(s_cham_scan_info.uid_len > 0U)
+    {
+        char uid[22];
+        size_t pos = 0U;
+        uint8_t show = (s_cham_scan_info.uid_len > 7U) ? 7U : s_cham_scan_info.uid_len;
+        for(uint8_t i = 0U; (i < show) && (pos + 2U < sizeof(uid)); i++)
+        {
+            pos += (size_t)snprintf(&uid[pos], sizeof(uid) - pos, "%02X",
+                                    s_cham_scan_info.uid[i]);
+        }
+        uid[sizeof(uid) - 1U] = '\0';
+        (void)snprintf(line, sizeof(line), "UID %s", uid);
+    }
+    else
+    {
+        (void)snprintf(line, sizeof(line), "UID n/a");
+    }
+    poom_arduboy_set_cursor(4, 23);
+    (void)poom_arduboy_print(line);
+
+    /* Row 3: size (pages + bytes). Own buffer so the two %u (bounded at 10
+     * digits each by the compiler) can never trip format-truncation. */
+    {
+        char sz[32];
+        (void)snprintf(sz, sizeof(sz), "%u pg  %u bytes",
+                       (unsigned)s_cham_scan_info.pages,
+                       (unsigned)s_cham_scan_info.bytes);
+        poom_arduboy_set_cursor(4, 33);
+        (void)poom_arduboy_print(sz);
+    }
+
+    /* Row 4: the file it was saved as on the SD card. */
+    (void)snprintf(line, sizeof(line), "%.20s", (name[0] != '\0') ? name : "saved /nfc");
+    poom_arduboy_set_cursor(4, 43);
+    (void)poom_arduboy_print(line);
 
     poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:DISCARD"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:KEEP"));
+    (void)poom_arduboy_print(F("A:KEEP"));
+    poom_arduboy_set_cursor(64, 56);
+    (void)poom_arduboy_print(F("B:DISCARD"));
     poom_arduboy_display();
 }
 
@@ -7388,8 +7434,15 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(s_state == MENU_NFC_STATE_CHAM_SCAN_RESULT)
         {
-            /* B keeps the tag on the SD card and returns to the menu. */
-            s_cham_scan_path[0] = '\0';
+            /* B = Discard: delete the just-saved tag from the SD card. */
+            if(s_cham_scan_path[0] != '\0')
+            {
+                char abs_path[sizeof(SD_CARD_PATH) + sizeof(s_cham_scan_path)];
+                (void)snprintf(abs_path, sizeof(abs_path), "%s%s", SD_CARD_PATH,
+                               s_cham_scan_path);
+                (void)unlink(abs_path);
+                s_cham_scan_path[0] = '\0';
+            }
             s_state = MENU_NFC_STATE_CHAM_MENU;
         }
         else if(s_state == MENU_NFC_STATE_AMIIBO_SEARCH_KB)
@@ -7786,16 +7839,9 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if(ev.button == BTN_A)
         {
-            /* Discard the just-saved tag from the SD card. */
-            if(s_cham_scan_path[0] != '\0')
-            {
-                char abs_path[sizeof(SD_CARD_PATH) + sizeof(s_cham_scan_path)];
-                (void)snprintf(abs_path, sizeof(abs_path), "%s%s", SD_CARD_PATH,
-                               s_cham_scan_path);
-                (void)unlink(abs_path);
-                s_cham_scan_path[0] = '\0';
-            }
-            menu_nfc_set_info_return_("Discarded", "Not saved", MENU_NFC_STATE_CHAM_MENU);
+            /* A = Keep: leave the just-saved tag on the SD card. */
+            s_cham_scan_path[0] = '\0';
+            menu_nfc_set_info_return_("Kept", "On SD /nfc", MENU_NFC_STATE_CHAM_MENU);
         }
         menu_nfc_request_redraw_();
         return;

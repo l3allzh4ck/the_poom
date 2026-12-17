@@ -68,8 +68,11 @@ static const uint8_t PP_MAGIC[4] = {'P', 'P', 'T', '1'};
 
 #define PP_MAX_CLIENTS         (8U)      /* clients Evil tracks for a target AP */
 #define PP_MAX_CAUGHT          (8U)
-#define PP_MAX_ALL             (32U)     /* clients the all-area EVIL scan lists */
+#define PP_MAX_ALL             (48U)     /* clients the all-area EVIL scan lists */
 #define PP_UPLINK_TIMEOUT_MS   (12000U)  /* give up waiting for a Twin uplink IP */
+#define PP_SCAN_PASSES         (3U)      /* channel-hop passes per all-area scan */
+#define PP_SCAN_DWELL_MS       (300U)    /* dwell per channel, long enough to catch
+                                            idle clients that speak sporadically */
 
 #define PP_SD_DIR              SD_CARD_PATH "/poom_party"
 #define PP_SD_CLIENTS          PP_SD_DIR "/clients.txt"
@@ -520,26 +523,45 @@ static void pp_evil_sniff_clients_(void)
  * AP it is on and the channel it was heard on. That is what lets EVIL list all
  * clients in range without picking a network first, and still have the BSSID +
  * channel a targeted deauth needs. */
+static const uint8_t PP_BSSID_NONE[6] = {0, 0, 0, 0, 0, 0};
+
 static void pp_sniff_all_rx_cb_(void *buf, wifi_promiscuous_pkt_type_t type)
 {
-    if ((buf == NULL) || (type != WIFI_PKT_DATA)) return;
+    if (buf == NULL) return;
+    if ((type != WIFI_PKT_DATA) && (type != WIFI_PKT_MGMT)) return;
     const wifi_promiscuous_pkt_t *p = (const wifi_promiscuous_pkt_t *)buf;
     if (p->rx_ctrl.sig_len < 24) return;
     const uint8_t *h = p->payload;
+    const uint8_t fc0 = h[0];
     const uint8_t fc1 = h[1];
-    const bool to_ds   = (fc1 & 0x01U) != 0U;
-    const bool from_ds = (fc1 & 0x02U) != 0U;
+    const uint8_t ftype = (uint8_t)((fc0 >> 2) & 0x03U);
+    const uint8_t fsub  = (uint8_t)((fc0 >> 4) & 0x0FU);
     const uint8_t *addr1 = &h[4];   /* RA */
-    const uint8_t *addr2 = &h[10];  /* TA */
+    const uint8_t *addr2 = &h[10];  /* TA / SA */
 
     const uint8_t *client = NULL;
     const uint8_t *bssid  = NULL;
-    if (to_ds && !from_ds)      { client = addr2; bssid = addr1; } /* STA -> AP */
-    else if (!to_ds && from_ds) { client = addr1; bssid = addr2; } /* AP -> STA */
-    else return;                                                   /* ad-hoc/WDS/mgmt */
+
+    if (type == WIFI_PKT_MGMT)
+    {
+        /* Only probe requests (mgmt subtype 4) carry a station we care about;
+         * they surface idle/unassociated clients that send no data. The sender
+         * (addr2) is the station; it has no BSSID yet. */
+        if ((ftype != 0U) || (fsub != 4U)) return;
+        client = addr2;
+        bssid  = PP_BSSID_NONE;
+    }
+    else /* WIFI_PKT_DATA */
+    {
+        const bool to_ds   = (fc1 & 0x01U) != 0U;
+        const bool from_ds = (fc1 & 0x02U) != 0U;
+        if (to_ds && !from_ds)      { client = addr2; bssid = addr1; } /* STA -> AP */
+        else if (!to_ds && from_ds) { client = addr1; bssid = addr2; } /* AP -> STA */
+        else return;                                                   /* ad-hoc/WDS */
+        if (pp_mac_eq_(client, bssid)) return;
+    }
 
     if ((client[0] & 0x01U) != 0U) return;   /* multicast/broadcast, not a STA */
-    if (pp_mac_eq_(client, bssid)) return;
 
     const uint8_t ch = p->rx_ctrl.channel;
     for (uint16_t i = 0U; i < s_all_count; i++)
@@ -563,28 +585,44 @@ static void pp_sniff_all_rx_cb_(void *buf, wifi_promiscuous_pkt_type_t type)
 
 static void pp_evil_scan_all_clients_(void)
 {
-    s_all_count = 0U;
-    s_all_sel = 0U;
-    s_all_scroll = 0U;
+    /* The client list is cleared when the EVIL screen is entered, NOT here, so
+     * a rescan (R) accumulates what we see across runs instead of wiping the
+     * list each time - stations talk in bursts, so more passes = more found. */
     s_scanning = true;
     s_scan_pass = 0U;
     s_scan_ch = 0U;
+
+    /* A previous app (Karma, Marauder, a sniffer) may have left a narrow
+     * promiscuous filter set, which would silently drop the station traffic we
+     * need. Force it to management + data: management catches probe requests
+     * from idle/unassociated clients, data catches associated/streaming ones -
+     * the same frames the working per-AP sniff relies on. */
+    wifi_promiscuous_filter_t filt;
+    filt.filter_mask = (uint32_t)(WIFI_PROMIS_FILTER_MASK_MGMT |
+                                  WIFI_PROMIS_FILTER_MASK_DATA);
+    (void)esp_wifi_set_promiscuous_filter(&filt);
+
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(pp_sniff_all_rx_cb_);
     (void)poom_wifi_ctrl_set_promiscuous(true);
-    /* two passes across the 2.4 GHz channels, ~220 ms dwell each, so idle
-     * clients that only speak occasionally still get caught. Blocks the caller
-     * for ~5 s (same pattern as pp_evil_sniff_clients_); the draw task keeps
-     * refreshing the count + progress live via s_scanning/s_scan_ch. */
-    for (uint8_t pass = 0U; pass < 2U; pass++)
+
+    /* Channel-hop the 2.4 GHz band for several passes. Busy APs (and his lab)
+     * cluster on 1/6/11, so dwell twice as long there - that gives a streaming
+     * client the same kind of sit-and-listen the per-AP sniff gets on one
+     * channel. The draw task shows the live count + "ch X pass Y/N" so this
+     * does not look frozen while it blocks the caller. */
+    for (uint8_t pass = 0U; pass < PP_SCAN_PASSES; pass++)
     {
         s_scan_pass = (uint8_t)(pass + 1U);
         for (uint8_t ch = 1U; ch <= 13U; ch++)
         {
             s_scan_ch = ch;
             (void)poom_wifi_ctrl_set_channel(ch);
-            vTaskDelay(pdMS_TO_TICKS(220));
+            uint32_t dwell = PP_SCAN_DWELL_MS;
+            if ((ch == 1U) || (ch == 6U) || (ch == 11U)) dwell *= 2U;
+            vTaskDelay(pdMS_TO_TICKS(dwell));
         }
     }
+
     (void)poom_wifi_ctrl_set_promiscuous(false);
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(NULL);
     /* back to the control channel so ESP-NOW heartbeats keep reaching Twin */
@@ -815,8 +853,10 @@ static void pp_draw_twin_(void)
     if (s_twin_ssid[0] != '\0') { (void)snprintf(line, sizeof(line), "Cloning %.12s", s_twin_ssid); (void)poom_arduboy_print(line); }
     else                        (void)poom_arduboy_print(F("Waiting for probe"));
 
-    /* channel + link + pass-through state */
-    (void)snprintf(line, sizeof(line), "CH%u %s %s",
+    /* channel + security + link + pass-through state. The clone always
+     * broadcasts OPEN, so a WPA2 target will not auto-roam to it - surfacing
+     * OPEN here is the cue for why roaming only works against open targets. */
+    (void)snprintf(line, sizeof(line), "CH%u OPEN %s %s",
                    (unsigned)s_op_channel,
                    s_paired ? "LINK" : "solo",
                    s_passthrough ? "PASS" : "clone");
@@ -872,8 +912,9 @@ static void pp_draw_scanning_(const char *title, bool show_found)
     if (((pp_now_ms_() / 250U) & 1U) != 0U) poom_arduboy_fill_rect(96, 20, 6, 6, WHITE);
     if (s_scan_ch > 0U)
     {
-        (void)snprintf(line, sizeof(line), "ch %u  pass %u/2",
-                       (unsigned)s_scan_ch, (unsigned)s_scan_pass);
+        (void)snprintf(line, sizeof(line), "ch %u  pass %u/%u",
+                       (unsigned)s_scan_ch, (unsigned)s_scan_pass,
+                       (unsigned)PP_SCAN_PASSES);
         poom_arduboy_set_cursor(0, 32);
         (void)poom_arduboy_print(line);
     }
@@ -902,6 +943,10 @@ static void pp_draw_twin_uplink_(void)
                                                                   : "Joining...");
         poom_arduboy_set_cursor(0, 40);
         (void)poom_arduboy_print(st);
+        /* one radio: the uplink drags the clone onto the uplink's channel, so
+         * it no longer matches the target AP's channel. */
+        poom_arduboy_set_cursor(0, 48);
+        (void)poom_arduboy_print(F("Clone moves to its CH"));
         poom_arduboy_set_cursor(0, 56);
         (void)poom_arduboy_print(F("B:CANCEL"));
     }
@@ -944,15 +989,17 @@ static void pp_draw_twin_uplink_(void)
 static void pp_draw_evil_all_(void)
 {
     char line[22];
-    if (s_scanning) { pp_draw_scanning_("CLIENTS", true); return; }
+    if (s_scanning) { pp_draw_scanning_("ALL CLIENTS", true); return; }
     (void)snprintf(line, sizeof(line), "CLIENTS %u", (unsigned)s_all_count);
     pp_header_(line);
     if (s_all_count == 0U)
     {
-        poom_arduboy_set_cursor(6, 24);
-        (void)poom_arduboy_print(F("No clients seen."));
-        poom_arduboy_set_cursor(6, 34);
-        (void)poom_arduboy_print(F("A or R: scan again"));
+        poom_arduboy_set_cursor(4, 20);
+        (void)poom_arduboy_print(F("A: scan all clients"));
+        poom_arduboy_set_cursor(4, 32);
+        (void)poom_arduboy_print(F("L: pick a network"));
+        poom_arduboy_set_cursor(4, 44);
+        (void)poom_arduboy_print(F("B: back"));
     }
     else
     {
@@ -1005,7 +1052,7 @@ static void pp_draw_evil_all_(void)
     poom_arduboy_set_cursor(44, 56);
     (void)poom_arduboy_print(s_show_mac ? F("L:OUI") : F("L:MAC"));
     poom_arduboy_set_cursor(82, 56);
-    (void)poom_arduboy_print(F("R:RE B:AP"));
+    (void)poom_arduboy_print(F("R:RE B:<"));
     poom_arduboy_display();
 }
 
@@ -1129,8 +1176,13 @@ static void pp_draw_evil_run_(void)
         (void)poom_arduboy_print(line);
         /* pulse blip */
         if ((s_deauth_pulses & 1U) != 0U) poom_arduboy_fill_rect(110, 34, 6, 6, WHITE);
+        /* target security: an OPEN target can roam to the (open) twin; a
+         * secured one will not auto-join it, so flag that here. */
+        (void)snprintf(line, sizeof(line), "%s  tgt:%s",
+                       s_sweep_mode ? "SWEEP" : "TARGET",
+                       (s_target_ap.authmode == WIFI_AUTH_OPEN) ? "OPEN" : "WPA2");
         poom_arduboy_set_cursor(0, 44);
-        (void)poom_arduboy_print(s_sweep_mode ? F("mode:SWEEP") : F("mode:TARGET"));
+        (void)poom_arduboy_print(line);
     }
     poom_arduboy_set_cursor(84, 56);
     (void)poom_arduboy_print(F("B:STOP"));
@@ -1181,6 +1233,22 @@ static void pp_task_(void *arg)
                                  (s_screen == PP_SCREEN_PAIRING);
             pp_send_(still_pairing ? PP_MSG_HELLO : PP_MSG_HEARTBEAT,
                      s_op_channel, NULL, NULL);
+
+            /* ESP-NOW is fire-and-forget: the single TARGETING packet sent when
+             * the attack starts can be lost, leaving Twin showing "none yet".
+             * While we are attacking or guarding a target, keep re-announcing it
+             * once a second so Twin reliably learns which client to catch. */
+            if (!still_pairing && s_role == PP_ROLE_EVIL &&
+                (s_evil_running || s_guard) && s_target_ap_valid &&
+                (s_client_count > 0U))
+            {
+                uint16_t ti = (s_sweep_mode && s_evil_running) ? s_sweep_idx
+                                                               : s_client_sel;
+                if (ti < s_client_count)
+                {
+                    pp_send_(PP_MSG_TARGETING, s_op_channel, s_clients[ti], NULL);
+                }
+            }
         }
 
         if (s_role == PP_ROLE_TWIN && s_screen == PP_SCREEN_TWIN_STATUS)
@@ -1336,10 +1404,14 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                 {
                     s_role = PP_ROLE_EVIL;
                     s_show_mac = false;
-                    /* switch the screen first so the draw task shows the
-                     * "Scanning..." banner while the scan blocks this task. */
+                    /* Land on the client screen with an empty list and let the
+                     * user start the scan with A - don't silently kick off a
+                     * mystery scan the moment EVIL is chosen. Clear the list
+                     * here (once) so later rescans accumulate. */
+                    s_all_count = 0U;
+                    s_all_sel = 0U;
+                    s_all_scroll = 0U;
                     s_screen = PP_SCREEN_EVIL_ALL;
-                    pp_evil_scan_all_clients_();   /* broad: all clients in range */
                 }
             }
             else if (b.button == BTN_B) s_screen = PP_SCREEN_PAIRING;
@@ -1382,7 +1454,13 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
         case PP_SCREEN_EVIL_ALL:
             if (b.button == BTN_UP && s_all_sel > 0U) s_all_sel--;
             else if (b.button == BTN_DOWN && (s_all_sel + 1U) < s_all_count) s_all_sel++;
-            else if (b.button == BTN_LEFT) s_show_mac = !s_show_mac;
+            else if (b.button == BTN_LEFT)
+            {
+                /* empty list: LEFT = pick one network instead (per-AP mode).
+                 * populated list: LEFT = toggle OUI vendor vs full MAC. */
+                if (s_all_count == 0U) s_screen = PP_SCREEN_EVIL_SCAN;
+                else s_show_mac = !s_show_mac;
+            }
             else if (b.button == BTN_RIGHT) pp_evil_scan_all_clients_();
             else if (b.button == BTN_A)
             {
@@ -1402,8 +1480,12 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                     s_screen = PP_SCREEN_EVIL_MODE;
                 }
             }
-            /* B drops into the by-network flow (pick an AP, then its clients). */
-            else if (b.button == BTN_B) s_screen = PP_SCREEN_EVIL_SCAN;
+            /* B = back to role select (consistent exit), not another scan. */
+            else if (b.button == BTN_B)
+            {
+                s_role = PP_ROLE_NONE;
+                s_screen = PP_SCREEN_ROLE;
+            }
             break;
 
         case PP_SCREEN_EVIL_SCAN:
@@ -1422,7 +1504,8 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                     pp_evil_sniff_clients_();
                 }
             }
-            else if (b.button == BTN_B) s_screen = PP_SCREEN_ROLE;
+            /* B = back to the all-clients screen we came from. */
+            else if (b.button == BTN_B) s_screen = PP_SCREEN_EVIL_ALL;
             break;
 
         case PP_SCREEN_EVIL_CLIENTS:
