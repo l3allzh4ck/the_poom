@@ -68,6 +68,7 @@
 #include "menu_chess_link.h"
 #include "menu_shadow_tag.h"
 #include "menu_tether.h"
+#include "menu_poom_party_lab.h"
 #include "menu_poomgotchi.h"
 #include "menu_poom_droneid.h"
 #include "menu_poom_drone_scan.h"
@@ -1307,6 +1308,13 @@ static void action_lua_(void)
 // Menu model (mirrors the app-pack categories)
 // ==============================================================
 
+static void action_poom_party_lab_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_poom_party_lab_init();
+}
+
 static const poom_menu_item_t s_apps_beast[] = {
     {"CLI", action_cli_nfc_},
 #if CONFIG_OPENTHREAD_ENABLED && CONFIG_OPENTHREAD_CLI
@@ -1355,6 +1363,7 @@ static const poom_menu_item_t s_apps_beast[] = {
 #endif
     {"HTTP LOAD", action_http_load_},
     {"PROBE REQ", action_sniffer_},
+    {"POOM PARTY LAB", action_poom_party_lab_},
 };
 
 static const poom_menu_item_t s_apps_zen[] = {
