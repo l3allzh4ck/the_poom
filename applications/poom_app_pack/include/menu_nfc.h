@@ -14,6 +14,12 @@ extern "C" {
  */
 void menu_nfc_show(void);
 
+/**
+ * @brief Opens the NFC app straight on the CHAMELEON submenu (top-level entry).
+ * @return void
+ */
+void menu_nfc_show_chameleon(void);
+
 #ifdef __cplusplus
 }
 #endif
