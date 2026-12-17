@@ -1797,6 +1797,85 @@ chameleon_link_result_t chameleon_link_set_active_slot(uint8_t slot)
     return CHAMELEON_LINK_OK;
 }
 
+chameleon_link_result_t chameleon_link_set_slot_enabled(uint8_t slot, bool hf, bool enable)
+{
+    uint8_t buf[3];
+    chameleon_link_result_t r;
+
+    if(slot >= CHAMELEON_LINK_SLOT_COUNT)
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+    r = cham_open_(NULL, NULL, NULL);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    buf[0] = slot;
+    buf[1] = hf ? CHAM_SENSE_HF : CHAM_SENSE_LF;
+    buf[2] = enable ? 1U : 0U;
+    r = cham_cmd_ok_(CHAM_CMD_SET_SLOT_ENABLE, buf, 3U, CHAM_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    (void)cham_cmd_ok_(CHAM_CMD_SLOT_DATA_CONFIG_SAVE, NULL, 0U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+    return CHAMELEON_LINK_OK;
+}
+
+chameleon_link_result_t chameleon_link_set_slot_nick(uint8_t slot, bool hf, const char *name)
+{
+    uint8_t nick_buf[2U + CHAM_NICK_MAX];
+    size_t n;
+    chameleon_link_result_t r;
+
+    if((slot >= CHAMELEON_LINK_SLOT_COUNT) || (name == NULL))
+    {
+        return CHAMELEON_LINK_ERR_FILE;
+    }
+    cham_link_init_once_();
+    if(!s_link_init)
+    {
+        return CHAMELEON_LINK_ERR_NO_MEM;
+    }
+    r = cham_open_(NULL, NULL, NULL);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+
+    n = strlen(name);
+    if(n > CHAM_NICK_MAX)
+    {
+        n = CHAM_NICK_MAX;
+        /* Do not cut a UTF-8 character in half. */
+        while((n > 0U) && (((uint8_t)name[n] & 0xC0U) == 0x80U))
+        {
+            n--;
+        }
+    }
+    nick_buf[0] = slot;
+    nick_buf[1] = hf ? CHAM_SENSE_HF : CHAM_SENSE_LF;
+    if(n > 0U)
+    {
+        memcpy(&nick_buf[2], name, n);
+    }
+    r = cham_cmd_ok_(CHAM_CMD_SET_SLOT_TAG_NICK, nick_buf, (uint16_t)(2U + n),
+                     CHAM_SAVE_REPLY_TIMEOUT_MS);
+    if(r != CHAMELEON_LINK_OK)
+    {
+        return r;
+    }
+    (void)cham_cmd_ok_(CHAM_CMD_SLOT_DATA_CONFIG_SAVE, NULL, 0U, CHAM_SAVE_REPLY_TIMEOUT_MS);
+    return CHAMELEON_LINK_OK;
+}
+
 /** Fills a dump's UID/ATQA/SAK from the active slot's anti-collision data. */
 static void cham_fill_id_from_anti_coll_(poom_nfc_dump_t *dump)
 {

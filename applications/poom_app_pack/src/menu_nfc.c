@@ -178,7 +178,10 @@ typedef enum
     MENU_NFC_STATE_CHAM_SCAN_RESULT,
     MENU_NFC_STATE_CHAM_MANAGE_LOAD,
     MENU_NFC_STATE_CHAM_MANAGE,
+    MENU_NFC_STATE_CHAM_SLOT_ACTIONS,
     MENU_NFC_STATE_CHAM_MANAGE_ACT,
+    MENU_NFC_STATE_CHAM_RENAME_KB,
+    MENU_NFC_STATE_CHAM_RENAME_SAVE,
     MENU_NFC_STATE_CHAM_DEVICE_LOAD,
     MENU_NFC_STATE_CHAM_DEVICE,
     MENU_NFC_STATE_EMULATE_LIST,
@@ -387,6 +390,13 @@ static chameleon_scan_info_t s_cham_scan_info = {0};
 static uint8_t  s_cham_batt_pct = 0U;
 static uint16_t s_cham_batt_mv = 0U;
 static bool     s_cham_batt_ok = false;
+/* Slot manager: pending action (0 = set active, 1 = toggle HF, 2 = toggle LF)
+ * and the per-slot actions submenu selection. */
+static uint8_t  s_cham_manage_action = 0U;
+static uint8_t  s_cham_act_sel = 0U;
+/* Slot rename: on-screen keyboard and its edit buffer. */
+static poom_ui_keyboard_t s_cham_kb;
+static char     s_cham_nick[CHAMELEON_SLOT_NICK_MAX + 1] = "";
 
 /* Amiibo UI memory exists only while this submenu is open. */
 EXT_RAM_BSS_ATTR static menu_nfc_amiibo_ctx_t* s_amiibo = NULL;
@@ -2482,7 +2492,10 @@ static bool menu_nfc_cham_in_ui_(void)
            (s_state == MENU_NFC_STATE_CHAM_SCAN_RESULT) ||
            (s_state == MENU_NFC_STATE_CHAM_MANAGE_LOAD) ||
            (s_state == MENU_NFC_STATE_CHAM_MANAGE) ||
+           (s_state == MENU_NFC_STATE_CHAM_SLOT_ACTIONS) ||
            (s_state == MENU_NFC_STATE_CHAM_MANAGE_ACT) ||
+           (s_state == MENU_NFC_STATE_CHAM_RENAME_KB) ||
+           (s_state == MENU_NFC_STATE_CHAM_RENAME_SAVE) ||
            (s_state == MENU_NFC_STATE_CHAM_DEVICE_LOAD) ||
            (s_state == MENU_NFC_STATE_CHAM_DEVICE);
 }
@@ -2637,13 +2650,53 @@ static void menu_nfc_cham_manage_act_run_(void)
     chameleon_link_result_t result;
 
     s_cham_link_used = true;
-    /* Only "set active" for now; other actions land in a later push. */
-    result = chameleon_link_set_active_slot(s_cham_slot);
+    if(s_cham_manage_action == 1U)
+    {
+        /* Toggle the HF field. */
+        result = chameleon_link_set_slot_enabled(s_cham_slot, true,
+                                                 !s_cham_slots[s_cham_slot].hf_enabled);
+    }
+    else if(s_cham_manage_action == 2U)
+    {
+        /* Toggle the LF field. */
+        result = chameleon_link_set_slot_enabled(s_cham_slot, false,
+                                                 !s_cham_slots[s_cham_slot].lf_enabled);
+    }
+    else
+    {
+        result = chameleon_link_set_active_slot(s_cham_slot);
+    }
     s_menu_nfc_scan_cancel_requested = false;
 
     if(result == CHAMELEON_LINK_OK)
     {
-        /* Refresh the list so the active marker moves. */
+        /* Refresh the list so the active marker and HF/LF flags update. */
+        (void)chameleon_link_read_slots(s_cham_slots, menu_nfc_cham_read_progress_,
+                                        menu_nfc_cham_cancel_, NULL);
+        s_state = MENU_NFC_STATE_CHAM_MANAGE;
+        menu_nfc_request_redraw_();
+        return;
+    }
+    chameleon_link_result_text(result, &line1, &line2);
+    menu_nfc_set_info_return_(line1, line2, MENU_NFC_STATE_CHAM_MANAGE);
+}
+
+/** Runs in the UI task: writes the new slot nickname, then refreshes the list. */
+static void menu_nfc_cham_rename_save_run_(void)
+{
+    const char* line1 = NULL;
+    const char* line2 = NULL;
+    chameleon_link_result_t result;
+    /* Name the side that holds a tag (HF preferred); default HF for an empty slot. */
+    const bool hf = (s_cham_slots[s_cham_slot].lf_type != 0U) &&
+                    (s_cham_slots[s_cham_slot].hf_type == 0U) ? false : true;
+
+    s_cham_link_used = true;
+    result = chameleon_link_set_slot_nick(s_cham_slot, hf, s_cham_nick);
+    s_menu_nfc_scan_cancel_requested = false;
+
+    if(result == CHAMELEON_LINK_OK)
+    {
         (void)chameleon_link_read_slots(s_cham_slots, menu_nfc_cham_read_progress_,
                                         menu_nfc_cham_cancel_, NULL);
         s_state = MENU_NFC_STATE_CHAM_MANAGE;
@@ -2763,7 +2816,57 @@ static void menu_nfc_draw_cham_manage_(void)
         }
     }
     poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:ACTIVE"));
+    (void)poom_arduboy_print(F("A:ACTIONS"));
+    poom_arduboy_set_cursor(72, 56);
+    (void)poom_arduboy_print(F("B:BACK"));
+    poom_arduboy_display();
+}
+
+/** Per-slot actions submenu: set active, toggle HF/LF, rename. */
+static void menu_nfc_draw_cham_slot_actions_(void)
+{
+    char title[12];
+    char item[16];
+    uint8_t first = 0U;
+
+    /* "SLOT <n>": n is 1..8, so at most "SLOT 8" = 6 chars, fits title's 12. */
+    (void)snprintf(title, sizeof(title), "SLOT %u", (unsigned)(s_cham_slot + 1U));
+    menu_nfc_draw_frame_(title);
+
+    if(s_cham_act_sel >= 3U)
+    {
+        first = (uint8_t)(s_cham_act_sel - 2U);
+    }
+    if(first > 2U)   /* 5 items, 3 visible rows */
+    {
+        first = 2U;
+    }
+    for(uint8_t r = 0U; r < 3U; r++)
+    {
+        const uint8_t i = (uint8_t)(first + r);
+        const int16_t y = (int16_t)(LIST_Y0 + r * ROW_STEP);
+        const char* text = "";
+        switch(i)
+        {
+            case 0U: text = "Set active"; break;
+            case 1U: text = s_cham_slots[s_cham_slot].hf_enabled ? "HF: turn off"
+                                                                 : "HF: turn on";  break;
+            case 2U: text = s_cham_slots[s_cham_slot].lf_enabled ? "LF: turn off"
+                                                                 : "LF: turn on";  break;
+            case 3U: text = "Rename"; break;
+            default: text = "Back";   break;
+        }
+        /* Longest is "HF: turn off" = 12 chars, fits item's 16. */
+        (void)snprintf(item, sizeof(item), "%.15s", text);
+        poom_arduboy_set_cursor(4, y);
+        (void)poom_arduboy_print(item);
+        if(i == s_cham_act_sel)
+        {
+            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
+        }
+    }
+    poom_arduboy_set_cursor(0, 56);
+    (void)poom_arduboy_print(F("A:DO"));
     poom_arduboy_set_cursor(72, 56);
     (void)poom_arduboy_print(F("B:BACK"));
     poom_arduboy_display();
@@ -7559,7 +7662,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     menu_nfc_button_msg_t ev;
     (void)memcpy(&ev, msg->data, sizeof(ev));
 
-    if((s_state == MENU_NFC_STATE_AMIIBO_KEYBOARD) || (s_state == MENU_NFC_STATE_AMIIBO_SEARCH_KB))
+    if((s_state == MENU_NFC_STATE_AMIIBO_KEYBOARD) || (s_state == MENU_NFC_STATE_AMIIBO_SEARCH_KB) ||
+       (s_state == MENU_NFC_STATE_CHAM_RENAME_KB))
     {
         /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
         const uint8_t key = poom_ui_keyboard_map_event(ev.button, ev.event);
@@ -7591,6 +7695,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
        s_state == MENU_NFC_STATE_CHAM_SCANNING ||
        s_state == MENU_NFC_STATE_CHAM_MANAGE_LOAD ||
        s_state == MENU_NFC_STATE_CHAM_MANAGE_ACT ||
+       s_state == MENU_NFC_STATE_CHAM_RENAME_SAVE ||
        s_state == MENU_NFC_STATE_CHAM_DEVICE_LOAD)
     {
         if(ev.button == BTN_B)
@@ -7659,6 +7764,14 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         else if(s_state == MENU_NFC_STATE_CHAM_MANAGE)
         {
             s_state = MENU_NFC_STATE_CHAM_MENU;
+        }
+        else if(s_state == MENU_NFC_STATE_CHAM_SLOT_ACTIONS)
+        {
+            s_state = MENU_NFC_STATE_CHAM_MANAGE;
+        }
+        else if(s_state == MENU_NFC_STATE_CHAM_RENAME_KB)
+        {
+            s_state = MENU_NFC_STATE_CHAM_SLOT_ACTIONS;
         }
         else if(s_state == MENU_NFC_STATE_CHAM_DEVICE)
         {
@@ -7954,6 +8067,23 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         return;
     }
 
+    if(s_state == MENU_NFC_STATE_CHAM_RENAME_KB)
+    {
+        if(poom_ui_keyboard_handle_button(&s_cham_kb, ev.button) ==
+           POOM_UI_KEYBOARD_ACTION_ACCEPT)
+        {
+            /* Pump the UI task so the save runs in it. */
+            s_menu_nfc_scan_cancel_requested = false;
+            s_state = MENU_NFC_STATE_CHAM_RENAME_SAVE;
+            menu_nfc_request_redraw_();
+        }
+        else
+        {
+            poom_ui_keyboard_draw(&s_cham_kb);
+        }
+        return;
+    }
+
     if(s_state == MENU_NFC_STATE_AMIIBO_SLOT)
     {
         if((ev.button == BTN_UP) || (ev.button == BTN_RIGHT))
@@ -8038,9 +8168,47 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(ev.button == BTN_A)
         {
-            /* Make the selected slot the active one. */
-            s_menu_nfc_scan_cancel_requested = false;
-            s_state = MENU_NFC_STATE_CHAM_MANAGE_ACT;
+            /* Open the per-slot actions submenu. */
+            s_cham_act_sel = 0U;
+            s_state = MENU_NFC_STATE_CHAM_SLOT_ACTIONS;
+        }
+        menu_nfc_request_redraw_();
+        return;
+    }
+
+    if(s_state == MENU_NFC_STATE_CHAM_SLOT_ACTIONS)
+    {
+        /* Items: 0 Set active, 1 HF on/off, 2 LF on/off, 3 Rename, 4 Back. */
+        if((ev.button == BTN_UP) && (s_cham_act_sel > 0U))
+        {
+            s_cham_act_sel--;
+        }
+        else if((ev.button == BTN_DOWN) && (s_cham_act_sel + 1U < 5U))
+        {
+            s_cham_act_sel++;
+        }
+        else if(ev.button == BTN_A)
+        {
+            if(s_cham_act_sel == 3U)
+            {
+                /* Rename: seed the keyboard with the current nickname. */
+                (void)snprintf(s_cham_nick, sizeof(s_cham_nick), "%.32s",
+                               s_cham_slots[s_cham_slot].nick);
+                poom_ui_keyboard_init(&s_cham_kb, s_cham_nick, sizeof(s_cham_nick),
+                                      "Slot name");
+                s_state = MENU_NFC_STATE_CHAM_RENAME_KB;
+            }
+            else if(s_cham_act_sel == 4U)
+            {
+                s_state = MENU_NFC_STATE_CHAM_MANAGE;
+            }
+            else
+            {
+                /* 0 set active, 1 toggle HF, 2 toggle LF. */
+                s_cham_manage_action = s_cham_act_sel;
+                s_menu_nfc_scan_cancel_requested = false;
+                s_state = MENU_NFC_STATE_CHAM_MANAGE_ACT;
+            }
         }
         menu_nfc_request_redraw_();
         return;
@@ -8599,6 +8767,11 @@ static void menu_nfc_ui_task_(void *arg)
             menu_nfc_cham_manage_act_run_();
         }
 
+        if(s_state == MENU_NFC_STATE_CHAM_RENAME_SAVE)
+        {
+            menu_nfc_cham_rename_save_run_();
+        }
+
         if(s_state == MENU_NFC_STATE_CHAM_DEVICE_LOAD)
         {
             menu_nfc_cham_device_run_();
@@ -8709,7 +8882,10 @@ static void menu_nfc_ui_task_(void *arg)
                 case MENU_NFC_STATE_CHAM_SCAN_RESULT:     menu_nfc_draw_cham_scan_result_(); break;
                 case MENU_NFC_STATE_CHAM_MANAGE_LOAD:     menu_nfc_draw_busy_progress_("SLOTS", "Reading slots", 0U, 2U); break;
                 case MENU_NFC_STATE_CHAM_MANAGE:          menu_nfc_draw_cham_manage_(); break;
-                case MENU_NFC_STATE_CHAM_MANAGE_ACT:      menu_nfc_draw_busy_progress_("SLOTS", "Setting active", 0U, 2U); break;
+                case MENU_NFC_STATE_CHAM_SLOT_ACTIONS:    menu_nfc_draw_cham_slot_actions_(); break;
+                case MENU_NFC_STATE_CHAM_MANAGE_ACT:      menu_nfc_draw_busy_progress_("SLOTS", "Saving", 0U, 2U); break;
+                case MENU_NFC_STATE_CHAM_RENAME_KB:       poom_ui_keyboard_draw(&s_cham_kb); break;
+                case MENU_NFC_STATE_CHAM_RENAME_SAVE:     menu_nfc_draw_busy_progress_("RENAME", "Saving name", 0U, 2U); break;
                 case MENU_NFC_STATE_CHAM_DEVICE_LOAD:     menu_nfc_draw_busy_progress_("DEVICE", "Reading", 0U, 2U); break;
                 case MENU_NFC_STATE_CHAM_DEVICE:          menu_nfc_draw_cham_device_(); break;
                 case MENU_NFC_STATE_EMULATE_LIST:         menu_nfc_draw_emulate_list_(); break;

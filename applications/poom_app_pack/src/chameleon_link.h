@@ -203,6 +203,22 @@ chameleon_link_result_t chameleon_link_battery(uint8_t *out_pct, uint16_t *out_m
 chameleon_link_result_t chameleon_link_set_active_slot(uint8_t slot);
 
 /**
+ * @brief Enables or disables a slot's HF or LF field and saves the change.
+ * @param slot   Slot index 0..7.
+ * @param hf     true for the HF (13.56 MHz) field, false for LF (125 kHz).
+ * @param enable true to turn the field on, false to turn it off.
+ */
+chameleon_link_result_t chameleon_link_set_slot_enabled(uint8_t slot, bool hf, bool enable);
+
+/**
+ * @brief Renames a slot (its HF or LF nickname) and saves the change.
+ * @param slot Slot index 0..7.
+ * @param hf   true to name the HF side, false for the LF side.
+ * @param name New nickname, UTF-8, trimmed to the Chameleon's limit.
+ */
+chameleon_link_result_t chameleon_link_set_slot_nick(uint8_t slot, bool hf, const char *name);
+
+/**
  * @brief Reads one Chameleon slot back and saves it to the SD card.
  *
  * The slot's emulated NTAG/Ultralight data is pulled over Bluetooth and written
