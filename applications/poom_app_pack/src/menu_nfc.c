@@ -2652,7 +2652,7 @@ static void menu_nfc_draw_cham_slot_info_(void)
 {
     const chameleon_slot_info_t* slot = &s_cham_slots[s_cham_slot];
     char label[CHAMELEON_SLOT_NICK_MAX + 1];
-    char line[22];
+    char line[32];
     const bool can_save = (slot->kind == CHAMELEON_SLOT_NTAG);
 
     menu_nfc_draw_frame_("SLOT INFO");

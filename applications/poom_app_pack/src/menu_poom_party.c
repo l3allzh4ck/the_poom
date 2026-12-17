@@ -228,7 +228,7 @@ static char s_dns_feed[PP_DNS_FEED_MAX][40];
 static uint16_t s_dns_feed_count = 0U;
 static uint32_t s_dns_total = 0U;
 
-static char s_banner[22] = {0};         /* transient status line               */
+static char s_banner[24] = {0};         /* transient status line               */
 
 /* ---- forward decls ------------------------------------------------------- */
 static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user);
@@ -841,7 +841,7 @@ static void pp_draw_twin_(void)
     {
         if (s_twin_got_target)
         {
-            (void)snprintf(line, sizeof(line), "GOT TARGET DNS%lu", (unsigned long)s_dns_total);
+            (void)snprintf(line, sizeof(line), "GOT TARGET");
         }
         else
         {
@@ -1089,7 +1089,7 @@ static void pp_draw_evil_mode_(void)
 
 static void pp_draw_evil_run_(void)
 {
-    char line[22];
+    char line[32];
     pp_header_(s_guard ? "GUARD" : "EVIL");
 
     if (s_guard)
