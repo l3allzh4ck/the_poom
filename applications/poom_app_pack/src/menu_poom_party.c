@@ -43,6 +43,7 @@
 #include "poom_wifi_captive.h"
 #include "poom_wifi_attacks.h"
 #include "menu_wifi_detector_oui.h"
+#include "poom_wifi_profile_store.h"
 #include "sd_card.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
@@ -68,6 +69,7 @@ static const uint8_t PP_MAGIC[4] = {'P', 'P', 'T', '1'};
 #define PP_MAX_CLIENTS         (8U)      /* clients Evil tracks for a target AP */
 #define PP_MAX_CAUGHT          (8U)
 #define PP_MAX_ALL             (32U)     /* clients the all-area EVIL scan lists */
+#define PP_UPLINK_TIMEOUT_MS   (12000U)  /* give up waiting for a Twin uplink IP */
 
 #define PP_SD_DIR              SD_CARD_PATH "/poom_party"
 #define PP_SD_CLIENTS          PP_SD_DIR "/clients.txt"
@@ -127,6 +129,7 @@ typedef enum
     PP_SCREEN_ROLE,
     /* Twin */
     PP_SCREEN_TWIN_STATUS,
+    PP_SCREEN_TWIN_UPLINK,    /* pick a saved Wi-Fi as the pass-through uplink */
     /* Evil */
     PP_SCREEN_EVIL_ALL,       /* all clients in the area (OUI/MAC), pick one  */
     PP_SCREEN_EVIL_SCAN,      /* scanning / pick AP                           */
@@ -194,6 +197,30 @@ static bool s_passthrough = false;      /* NAPT enabled and uplink has IP      *
 static bool s_passthrough_tried = false;
 static uint8_t s_twin_client[6] = {0};
 static bool s_twin_have_client = false;
+
+/* Target hand-off from Evil: the client MAC Evil said it is pushing onto the
+ * clone (PP_MSG_TARGETING). Shown on the Twin screen so it is clear the two
+ * POOMs are coordinating, and flagged when that exact client actually joins. */
+static uint8_t s_twin_from_evil[6] = {0};
+static bool s_twin_from_evil_valid = false;
+static bool s_twin_got_target = false;
+
+/* Twin uplink picker: choose a saved Wi-Fi profile as the STA uplink so the
+ * clone can pass clients through (NAPT). No keyboard here - networks are saved
+ * in Settings > WIFI PROFILES. */
+static poom_wifi_profile_t s_uplinks[POOM_WIFI_PROFILE_MAX];
+static uint16_t s_uplink_count = 0U;
+static uint16_t s_uplink_sel = 0U;
+static uint16_t s_uplink_scroll = 0U;
+static bool s_uplink_connecting = false;
+static uint32_t s_uplink_mark_ms = 0U;
+static char s_uplink_ssid[POOM_WIFI_PROFILE_SSID_CAP] = {0};
+
+/* Live scan progress (set by the blocking scan running in the button task; read
+ * by the draw task so the screen shows "Scanning..." instead of looking hung). */
+static volatile bool s_scanning = false;
+static volatile uint8_t s_scan_ch = 0U;
+static volatile uint8_t s_scan_pass = 0U;
 
 /* DNS feed (shown on Guard / Twin). Small ring of recent domains. */
 #define PP_DNS_FEED_MAX (6U)
@@ -356,7 +383,11 @@ static void pp_link_rx_cb_(const esp_now_recv_info_t *info, const uint8_t *data,
             pp_add_caught_(pkt.client);
             break;
         case PP_MSG_TARGETING:
-            /* Twin: informational - who Evil is pushing now. */
+            /* Twin: Evil told us which client it is pushing onto the clone.
+             * Remember it so the Twin screen can show the target and flag it
+             * the moment that exact client joins. */
+            memcpy(s_twin_from_evil, pkt.client, 6);
+            s_twin_from_evil_valid = true;
             break;
         case PP_MSG_RENUDGE:
             /* Evil (guard): Twin says client drifted back; allow one nudge. */
@@ -424,10 +455,13 @@ static void pp_evil_scan_aps_(void)
     s_ap_sel = 0U;
     s_ap_scroll = 0U;
 
-    if (esp_wifi_scan_start(&cfg, true) != ESP_OK) return;
+    s_scanning = true;
+    esp_err_t scan_err = esp_wifi_scan_start(&cfg, true);
+    if (scan_err != ESP_OK) { s_scanning = false; return; }
     uint16_t num = (uint16_t)(sizeof(s_aps) / sizeof(s_aps[0]));
     if (esp_wifi_scan_get_ap_records(&num, s_aps) != ESP_OK) { num = 0U; }
     s_ap_count = num;
+    s_scanning = false;
 }
 
 /* Promiscuous client sniff: collect station MACs seen talking to the target
@@ -468,6 +502,9 @@ static void pp_evil_sniff_clients_(void)
     s_client_count = 0U;
     s_client_sel = 0U;
     if (!s_target_ap_valid) return;
+    s_scanning = true;
+    s_scan_pass = 1U;
+    s_scan_ch = (uint8_t)s_target_ap.primary;
     (void)poom_wifi_ctrl_set_channel((uint8_t)s_target_ap.primary);
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(pp_sniff_rx_cb_);
     (void)poom_wifi_ctrl_set_promiscuous(true);
@@ -475,6 +512,7 @@ static void pp_evil_sniff_clients_(void)
     vTaskDelay(pdMS_TO_TICKS(3000));
     (void)poom_wifi_ctrl_set_promiscuous(false);
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(NULL);
+    s_scanning = false;
 }
 
 /* All-area client sniff: unlike pp_sniff_rx_cb_ (which only keeps stations
@@ -528,16 +566,21 @@ static void pp_evil_scan_all_clients_(void)
     s_all_count = 0U;
     s_all_sel = 0U;
     s_all_scroll = 0U;
+    s_scanning = true;
+    s_scan_pass = 0U;
+    s_scan_ch = 0U;
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(pp_sniff_all_rx_cb_);
     (void)poom_wifi_ctrl_set_promiscuous(true);
     /* two passes across the 2.4 GHz channels, ~220 ms dwell each, so idle
      * clients that only speak occasionally still get caught. Blocks the caller
      * for ~5 s (same pattern as pp_evil_sniff_clients_); the draw task keeps
-     * refreshing the count live. */
+     * refreshing the count + progress live via s_scanning/s_scan_ch. */
     for (uint8_t pass = 0U; pass < 2U; pass++)
     {
+        s_scan_pass = (uint8_t)(pass + 1U);
         for (uint8_t ch = 1U; ch <= 13U; ch++)
         {
+            s_scan_ch = ch;
             (void)poom_wifi_ctrl_set_channel(ch);
             vTaskDelay(pdMS_TO_TICKS(220));
         }
@@ -546,6 +589,7 @@ static void pp_evil_scan_all_clients_(void)
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(NULL);
     /* back to the control channel so ESP-NOW heartbeats keep reaching Twin */
     (void)poom_wifi_ctrl_set_channel(s_op_channel);
+    s_scanning = false;
 }
 
 static void pp_evil_start_targeted_(void)
@@ -613,6 +657,10 @@ static void pp_twin_poll_clients_(void)
                 s_twin_have_client = true;
                 s_twin_target_acquired = true;
                 pp_add_caught_(clients[i].mac);
+                if (s_twin_from_evil_valid && pp_mac_eq_(clients[i].mac, s_twin_from_evil))
+                {
+                    s_twin_got_target = true;
+                }
                 (void)poom_wifi_karma_get_active_ssid(s_twin_ssid, sizeof(s_twin_ssid));
                 pp_log_client_caught_(clients[i].mac, s_twin_ssid);
                 pp_send_(PP_MSG_CLIENT_JOINED, s_op_channel, clients[i].mac, NULL);
@@ -634,12 +682,25 @@ static esp_err_t pp_twin_start_(void)
     s_twin_have_client = false;
     s_passthrough = false;
     s_passthrough_tried = false;
+    s_twin_from_evil_valid = false;
+    s_twin_got_target = false;
+    s_uplink_connecting = false;
     return ESP_OK;
 }
 
 static void pp_twin_stop_(void)
 {
     (void)poom_wifi_karma_stop();
+}
+
+/* Load the saved Wi-Fi profiles into the uplink picker. */
+static void pp_uplink_load_(void)
+{
+    s_uplink_count = 0U;
+    poom_wifi_profile_store_load(s_uplinks, POOM_WIFI_PROFILE_MAX, &s_uplink_count);
+    if (s_uplink_count > POOM_WIFI_PROFILE_MAX) s_uplink_count = POOM_WIFI_PROFILE_MAX;
+    s_uplink_sel = 0U;
+    s_uplink_scroll = 0U;
 }
 
 /* ========================================================================== */
@@ -658,6 +719,27 @@ static void pp_mac_str_(char *out, size_t n, const uint8_t *m)
 {
     (void)snprintf(out, n, "%02X:%02X:%02X:%02X:%02X:%02X",
                    m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+
+/* Compact client id for narrow status lines: OUI vendor + last two bytes, or a
+ * short tail for a randomized MAC, or the full MAC when the OUI is unknown. */
+static void pp_short_id_(char *out, size_t n, const uint8_t *m)
+{
+    if (menu_wifi_detector_oui_is_random(m))
+    {
+        (void)snprintf(out, n, "~rnd %02X%02X", m[4], m[5]);
+        return;
+    }
+    const char *vendor = menu_wifi_detector_oui_vendor(m);
+    if (vendor != NULL)
+    {
+        (void)snprintf(out, n, "%.9s %02X%02X", vendor, m[4], m[5]);
+    }
+    else
+    {
+        (void)snprintf(out, n, "%02X%02X%02X%02X%02X%02X",
+                       m[0], m[1], m[2], m[3], m[4], m[5]);
+    }
 }
 
 static void pp_draw_confirm_(void)
@@ -727,44 +809,142 @@ static void pp_draw_twin_(void)
     char line[22];
     pp_header_("TWIN");
 
-    poom_arduboy_set_cursor(0, 14);
-    if (s_twin_target_acquired)      (void)poom_arduboy_print(F("TARGET ACQUIRED"));
-    else if (s_twin_ssid[0] != '\0') { (void)snprintf(line, sizeof(line), "Cloning %.11s", s_twin_ssid); (void)poom_arduboy_print(line); }
-    else                             (void)poom_arduboy_print(F("Waiting..."));
+    char id[20];
 
-    /* channel + link state */
+    poom_arduboy_set_cursor(0, 13);
+    if (s_twin_ssid[0] != '\0') { (void)snprintf(line, sizeof(line), "Cloning %.12s", s_twin_ssid); (void)poom_arduboy_print(line); }
+    else                        (void)poom_arduboy_print(F("Waiting for probe"));
+
+    /* channel + link + pass-through state */
     (void)snprintf(line, sizeof(line), "CH%u %s %s",
                    (unsigned)s_op_channel,
                    s_paired ? "LINK" : "solo",
                    s_passthrough ? "PASS" : "clone");
-    poom_arduboy_set_cursor(0, 24);
+    poom_arduboy_set_cursor(0, 23);
     (void)poom_arduboy_print(line);
 
-    if (s_twin_have_client)
+    /* the hand-off: the client Evil told us (over ESP-NOW) it is pushing. */
+    if (s_twin_from_evil_valid)
     {
-        pp_mac_str_(line, sizeof(line), s_twin_client);
-        poom_arduboy_set_cursor(0, 34);
-        (void)poom_arduboy_print(line);
-        /* up/down activity indicator. Real per-client byte bars are an
-         * on-device step; here we show link/online + DNS seen count. */
-        (void)snprintf(line, sizeof(line), "DNS %lu", (unsigned long)s_dns_total);
-        poom_arduboy_set_cursor(0, 44);
-        (void)poom_arduboy_print(line);
+        pp_short_id_(id, sizeof(id), s_twin_from_evil);
+        (void)snprintf(line, sizeof(line), "Catch %.15s", id);
     }
     else
     {
-        poom_arduboy_set_cursor(0, 38);
-        (void)poom_arduboy_print(F("No client yet"));
+        (void)snprintf(line, sizeof(line), "Catch: none yet");
     }
+    poom_arduboy_set_cursor(0, 33);
+    (void)poom_arduboy_print(line);
+
+    /* who is actually on the clone, and whether it is the hand-off target. */
+    if (s_twin_have_client)
+    {
+        if (s_twin_got_target)
+        {
+            (void)snprintf(line, sizeof(line), "GOT TARGET DNS%lu", (unsigned long)s_dns_total);
+        }
+        else
+        {
+            pp_short_id_(id, sizeof(id), s_twin_client);
+            (void)snprintf(line, sizeof(line), "On %.14s", id);
+        }
+    }
+    else
+    {
+        (void)snprintf(line, sizeof(line), "No client yet");
+    }
+    poom_arduboy_set_cursor(0, 43);
+    (void)poom_arduboy_print(line);
 
     poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("B:EXIT"));
+    (void)poom_arduboy_print(F("A:UPLINK  B:EXIT"));
+    poom_arduboy_display();
+}
+
+/* Shown while a blocking scan runs, so the screen never looks frozen. */
+static void pp_draw_scanning_(const char *title, bool show_found)
+{
+    char line[22];
+    pp_header_(title);
+    poom_arduboy_set_cursor(0, 20);
+    (void)poom_arduboy_print(F("Scanning..."));
+    /* little moving blip so it is visibly alive */
+    if (((pp_now_ms_() / 250U) & 1U) != 0U) poom_arduboy_fill_rect(96, 20, 6, 6, WHITE);
+    if (s_scan_ch > 0U)
+    {
+        (void)snprintf(line, sizeof(line), "ch %u  pass %u/2",
+                       (unsigned)s_scan_ch, (unsigned)s_scan_pass);
+        poom_arduboy_set_cursor(0, 32);
+        (void)poom_arduboy_print(line);
+    }
+    if (show_found)
+    {
+        (void)snprintf(line, sizeof(line), "found %u", (unsigned)s_all_count);
+        poom_arduboy_set_cursor(0, 44);
+        (void)poom_arduboy_print(line);
+    }
+    poom_arduboy_display();
+}
+
+static void pp_draw_twin_uplink_(void)
+{
+    char line[22];
+    pp_header_("UPLINK");
+    if (s_uplink_connecting)
+    {
+        poom_arduboy_set_cursor(0, 16);
+        (void)poom_arduboy_print(F("Connecting to:"));
+        poom_arduboy_set_cursor(0, 26);
+        (void)poom_arduboy_print(s_uplink_ssid);
+        const char *st = poom_wifi_ctrl_sta_has_ip()
+                             ? "Got IP - pass-through"
+                             : (poom_wifi_ctrl_sta_is_connected() ? "Linked, waiting IP..."
+                                                                  : "Joining...");
+        poom_arduboy_set_cursor(0, 40);
+        (void)poom_arduboy_print(st);
+        poom_arduboy_set_cursor(0, 56);
+        (void)poom_arduboy_print(F("B:CANCEL"));
+    }
+    else if (s_uplink_count == 0U)
+    {
+        poom_arduboy_set_cursor(0, 16);
+        (void)poom_arduboy_print(F("No saved Wi-Fi."));
+        poom_arduboy_set_cursor(0, 28);
+        (void)poom_arduboy_print(F("Add one in Settings"));
+        poom_arduboy_set_cursor(0, 38);
+        (void)poom_arduboy_print(F("> WIFI PROFILES,"));
+        poom_arduboy_set_cursor(0, 48);
+        (void)poom_arduboy_print(F("then come back."));
+        poom_arduboy_set_cursor(0, 56);
+        (void)poom_arduboy_print(F("B:BACK"));
+    }
+    else
+    {
+        if (s_uplink_sel < s_uplink_scroll) s_uplink_scroll = s_uplink_sel;
+        if (s_uplink_sel >= s_uplink_scroll + 4U) s_uplink_scroll = (uint16_t)(s_uplink_sel - 3U);
+        for (uint16_t row = 0U; row < 4U; row++)
+        {
+            uint16_t idx = (uint16_t)(s_uplink_scroll + row);
+            if (idx >= s_uplink_count) break;
+            int16_t y = (int16_t)(13 + row * 10);
+            (void)snprintf(line, sizeof(line), "%.18s", s_uplinks[idx].ssid);
+            poom_arduboy_set_cursor(2, y);
+            (void)poom_arduboy_print(line);
+            if (idx == s_uplink_sel)
+            {
+                poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, 9, INVERT);
+            }
+        }
+        poom_arduboy_set_cursor(0, 56);
+        (void)poom_arduboy_print(F("A:LINK  UP/DN  B:<"));
+    }
     poom_arduboy_display();
 }
 
 static void pp_draw_evil_all_(void)
 {
     char line[22];
+    if (s_scanning) { pp_draw_scanning_("CLIENTS", true); return; }
     (void)snprintf(line, sizeof(line), "CLIENTS %u", (unsigned)s_all_count);
     pp_header_(line);
     if (s_all_count == 0U)
@@ -832,6 +1012,7 @@ static void pp_draw_evil_all_(void)
 static void pp_draw_evil_scan_(void)
 {
     char line[22];
+    if (s_scanning) { pp_draw_scanning_("APS", false); return; }
     (void)snprintf(line, sizeof(line), "APS %u", (unsigned)s_ap_count);
     pp_header_(line);
     if (s_ap_count == 0U)
@@ -864,6 +1045,7 @@ static void pp_draw_evil_scan_(void)
 static void pp_draw_evil_clients_(void)
 {
     char line[22];
+    if (s_scanning) { pp_draw_scanning_("CLIENTS", false); return; }
     (void)snprintf(line, sizeof(line), "CLIENTS %u", (unsigned)s_client_count);
     pp_header_(line);
     if (s_client_count == 0U)
@@ -912,20 +1094,26 @@ static void pp_draw_evil_run_(void)
 
     if (s_guard)
     {
-        poom_arduboy_set_cursor(0, 14);
+        char id[20];
+        poom_arduboy_set_cursor(0, 13);
         (void)poom_arduboy_print(F("Guard: holding"));
-        /* live DNS feed */
-        uint16_t shown = (s_dns_feed_count < PP_DNS_FEED_MAX) ? s_dns_feed_count : PP_DNS_FEED_MAX;
-        for (uint16_t i = 0U; i < shown && i < 3U; i++)
-        {
-            uint16_t slot = (s_dns_feed_count - 1U - i) % PP_DNS_FEED_MAX;
-            poom_arduboy_set_cursor(0, (int16_t)(24 + i * 9));
-            (void)poom_arduboy_print(s_dns_feed[slot]);
-        }
+        /* which client we are holding (the hand-off target, Evil side) */
+        pp_short_id_(id, sizeof(id), s_clients[s_client_sel]);
+        (void)snprintf(line, sizeof(line), "Held %.15s", id);
+        poom_arduboy_set_cursor(0, 23);
+        (void)poom_arduboy_print(line);
+        /* counters lifted up off the bottom bar */
         (void)snprintf(line, sizeof(line), "DNS:%lu caught:%u",
                        (unsigned long)s_dns_total, (unsigned)s_caught_count);
-        poom_arduboy_set_cursor(0, 52);
+        poom_arduboy_set_cursor(0, 33);
         (void)poom_arduboy_print(line);
+        /* newest DNS line, if any (feed fills once a DNS tap is wired) */
+        if (s_dns_feed_count > 0U)
+        {
+            uint16_t slot = (uint16_t)((s_dns_feed_count - 1U) % PP_DNS_FEED_MAX);
+            poom_arduboy_set_cursor(0, 44);
+            (void)poom_arduboy_print(s_dns_feed[slot]);
+        }
     }
     else
     {
@@ -957,6 +1145,7 @@ static void pp_draw_(void)
         case PP_SCREEN_PAIRING:       pp_draw_pairing_();       break;
         case PP_SCREEN_ROLE:          pp_draw_role_();          break;
         case PP_SCREEN_TWIN_STATUS:   pp_draw_twin_();          break;
+        case PP_SCREEN_TWIN_UPLINK:   pp_draw_twin_uplink_();   break;
         case PP_SCREEN_EVIL_ALL:      pp_draw_evil_all_();      break;
         case PP_SCREEN_EVIL_SCAN:     pp_draw_evil_scan_();     break;
         case PP_SCREEN_EVIL_CLIENTS:  pp_draw_evil_clients_();  break;
@@ -1004,6 +1193,26 @@ static void pp_task_(void *arg)
             if (!s_passthrough && s_twin_have_client && poom_wifi_ctrl_sta_has_ip())
             {
                 pp_twin_try_passthrough_();
+            }
+        }
+        else if (s_role == PP_ROLE_TWIN && s_screen == PP_SCREEN_TWIN_UPLINK && s_uplink_connecting)
+        {
+            /* Uplink joining: once the STA has an IP, enable NAPT so the clone
+             * passes clients through, then drop back to the Twin screen. If no
+             * IP arrives in time, fall back to clone-only and say so. */
+            if (poom_wifi_ctrl_sta_has_ip())
+            {
+                pp_twin_try_passthrough_();
+                s_uplink_connecting = false;
+                s_screen = PP_SCREEN_TWIN_STATUS;
+                (void)snprintf(s_banner, sizeof(s_banner),
+                               s_passthrough ? "Pass-through on" : "No NAT - clone only");
+            }
+            else if (now - s_uplink_mark_ms > PP_UPLINK_TIMEOUT_MS)
+            {
+                s_uplink_connecting = false;
+                s_screen = PP_SCREEN_TWIN_STATUS;
+                (void)snprintf(s_banner, sizeof(s_banner), "No uplink - clone only");
             }
         }
         else if (s_role == PP_ROLE_EVIL && s_screen == PP_SCREEN_EVIL_RUN)
@@ -1127,20 +1336,47 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                 {
                     s_role = PP_ROLE_EVIL;
                     s_show_mac = false;
-                    pp_evil_scan_all_clients_();   /* broad: all clients in range */
+                    /* switch the screen first so the draw task shows the
+                     * "Scanning..." banner while the scan blocks this task. */
                     s_screen = PP_SCREEN_EVIL_ALL;
+                    pp_evil_scan_all_clients_();   /* broad: all clients in range */
                 }
             }
             else if (b.button == BTN_B) s_screen = PP_SCREEN_PAIRING;
             break;
 
         case PP_SCREEN_TWIN_STATUS:
-            if (b.button == BTN_B)
+            if (b.button == BTN_A)
+            {
+                /* open the uplink picker (saved Wi-Fi) for pass-through */
+                pp_uplink_load_();
+                s_screen = PP_SCREEN_TWIN_UPLINK;
+            }
+            else if (b.button == BTN_B)
             {
                 pp_twin_stop_();
                 s_role = PP_ROLE_NONE;
                 s_screen = PP_SCREEN_ROLE;
             }
+            break;
+
+        case PP_SCREEN_TWIN_UPLINK:
+            if (s_uplink_connecting)
+            {
+                /* while connecting, B cancels back to the Twin status screen */
+                if (b.button == BTN_B) { s_uplink_connecting = false; s_screen = PP_SCREEN_TWIN_STATUS; }
+            }
+            else if (b.button == BTN_UP && s_uplink_sel > 0U) s_uplink_sel--;
+            else if (b.button == BTN_DOWN && (s_uplink_sel + 1U) < s_uplink_count) s_uplink_sel++;
+            else if (b.button == BTN_A && s_uplink_count > 0U)
+            {
+                (void)snprintf(s_uplink_ssid, sizeof(s_uplink_ssid), "%.32s", s_uplinks[s_uplink_sel].ssid);
+                const char *pw = s_uplinks[s_uplink_sel].pass;
+                (void)poom_wifi_ctrl_sta_connect(s_uplink_ssid, (pw[0] != '\0') ? pw : NULL);
+                s_uplink_connecting = true;
+                s_uplink_mark_ms = pp_now_ms_();
+            }
+            else if (b.button == BTN_B) s_screen = PP_SCREEN_TWIN_STATUS;
             break;
 
         case PP_SCREEN_EVIL_ALL:
@@ -1180,8 +1416,10 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                 {
                     s_target_ap = s_aps[s_ap_sel];
                     s_target_ap_valid = true;
-                    pp_evil_sniff_clients_();
+                    /* show the scanning banner on the clients screen during the
+                     * blocking sniff rather than looking frozen on the AP list. */
                     s_screen = PP_SCREEN_EVIL_CLIENTS;
+                    pp_evil_sniff_clients_();
                 }
             }
             else if (b.button == BTN_B) s_screen = PP_SCREEN_ROLE;
@@ -1286,6 +1524,11 @@ void menu_poom_party_init(void)
     s_renudge_req = false;
     s_twin_ssid[0] = '\0'; s_twin_target_acquired = false;
     s_twin_have_client = false; s_passthrough = false; s_passthrough_tried = false;
+    s_twin_from_evil_valid = false; s_twin_got_target = false;
+    memset(s_twin_from_evil, 0, sizeof(s_twin_from_evil));
+    s_uplink_count = 0U; s_uplink_sel = 0U; s_uplink_scroll = 0U;
+    s_uplink_connecting = false; s_uplink_mark_ms = 0U; s_uplink_ssid[0] = '\0';
+    s_scanning = false; s_scan_ch = 0U; s_scan_pass = 0U;
     s_dns_feed_count = 0U; s_dns_total = 0U;
     s_banner[0] = '\0';
 
