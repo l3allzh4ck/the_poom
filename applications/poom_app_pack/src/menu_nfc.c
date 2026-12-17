@@ -515,6 +515,27 @@ static bool menu_nfc_t2t_cancel_requested_(void* user_ctx)
            ((xTaskGetTickCount() - context->started_tick) >= context->timeout_ticks);
 }
 
+/*
+ * Draw the inverted header title centred across the bar. A long title is
+ * truncated to what fits; the list rows below stay left-aligned. Glyph advance
+ * is 6 px at text size 1 (same basis as the other centred headers in the UI).
+ */
+static void menu_nfc_draw_header_title_(const char *title)
+{
+    const char *t = (title != NULL) ? title : "NFC";
+    char buf[24];
+    size_t max_chars = (size_t)(ARDUBOY_WIDTH / 6);
+    if(max_chars > (sizeof(buf) - 1U)) max_chars = sizeof(buf) - 1U;
+    size_t n = 0U;
+    while((t[n] != '\0') && (n < max_chars)) n++;
+    memcpy(buf, t, n);
+    buf[n] = '\0';
+    int x = ((int)ARDUBOY_WIDTH - (int)(n * 6U)) / 2;
+    if(x < 0) x = 0;
+    poom_arduboy_set_cursor((int16_t)x, 2);
+    (void)poom_arduboy_print(buf);
+}
+
 /**
  * @brief Draws the current menu state.
  *
@@ -526,8 +547,7 @@ static void menu_nfc_draw_frame_(const char *title)
     poom_arduboy_clear();
     poom_arduboy_set_text_size(1);
 
-    poom_arduboy_set_cursor(46, 2);
-    (void)poom_arduboy_print(title ? title : "NFC");
+    menu_nfc_draw_header_title_(title);
     poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
 
     poom_arduboy_draw_rect(0, BOX_Y, ARDUBOY_WIDTH, BOX_H, WHITE);
@@ -543,8 +563,7 @@ static void menu_nfc_draw_menu_frame_(const char *title)
     poom_arduboy_clear();
     poom_arduboy_set_text_size(1);
 
-    poom_arduboy_set_cursor(46, 2);
-    (void)poom_arduboy_print(title ? title : "NFC");
+    menu_nfc_draw_header_title_(title);
     poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
 }
 
