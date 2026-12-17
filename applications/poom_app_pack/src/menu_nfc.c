@@ -2717,10 +2717,12 @@ static void menu_nfc_draw_cham_scan_result_(void)
     poom_arduboy_set_cursor(4, 13);
     (void)poom_arduboy_print(line);
 
-    /* Row 2: UID (first few bytes, enough to fit the line). */
+    /* Row 2: UID. Show up to 7 bytes = 14 hex chars; the buffer is sized to
+     * exactly that worst case so the compiler can bound "UID %s" below line's
+     * 22 bytes ("UID " + 14 + NUL = 19). */
     if(s_cham_scan_info.uid_len > 0U)
     {
-        char uid[22];
+        char uid[15];
         size_t pos = 0U;
         uint8_t show = (s_cham_scan_info.uid_len > 7U) ? 7U : s_cham_scan_info.uid_len;
         for(uint8_t i = 0U; (i < show) && (pos + 2U < sizeof(uid)); i++)
