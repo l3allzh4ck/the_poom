@@ -85,7 +85,8 @@ typedef struct
     uint16_t pages;       /**< Pages read back */
     uint16_t bytes;       /**< pages x 4 */
     bool     is_amiibo;   /**< Looks like a Nintendo Amiibo (NTAG215 + amiibo CC) */
-    char     type[12];    /**< Chip type text, e.g. "NTAG215" */
+    bool     identified_only; /**< Named from ATQA/SAK but not dumped (e.g. Classic) */
+    char     type[24];    /**< Chip type text, e.g. "NTAG215" or "MIFARE Classic 1K" */
 } chameleon_scan_info_t;
 
 /**

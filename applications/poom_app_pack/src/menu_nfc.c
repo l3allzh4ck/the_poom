@@ -3049,6 +3049,20 @@ static void menu_nfc_draw_cham_scan_result_(void)
     poom_arduboy_set_cursor(4, 23);
     (void)poom_arduboy_print(line);
 
+    if(s_cham_scan_info.identified_only)
+    {
+        /* Named from ATQA/SAK but not page-dumped (e.g. MIFARE Classic): say so
+         * instead of showing an empty size and a phantom saved file. */
+        poom_arduboy_set_cursor(4, 33);
+        (void)poom_arduboy_print(F("Read not supported"));
+        poom_arduboy_set_cursor(4, 43);
+        (void)poom_arduboy_print(F("here yet"));
+        poom_arduboy_set_cursor(0, 56);
+        (void)poom_arduboy_print(F("B:BACK"));
+        poom_arduboy_display();
+        return;
+    }
+
     /* Row 3: size (pages + bytes). Own buffer so the two %u (bounded at 10
      * digits each by the compiler) can never trip format-truncation. */
     {
@@ -8264,7 +8278,12 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
     if(s_state == MENU_NFC_STATE_CHAM_SCAN_RESULT)
     {
-        if(ev.button == BTN_A)
+        if(s_cham_scan_info.identified_only)
+        {
+            /* Nothing was saved, so A/B both just return. */
+            s_state = MENU_NFC_STATE_CHAM_MENU;
+        }
+        else if(ev.button == BTN_A)
         {
             /* A = Keep: leave the just-saved tag on the SD card. */
             s_cham_scan_path[0] = '\0';

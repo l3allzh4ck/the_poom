@@ -21,6 +21,7 @@
 #include "poom_ble_scan.h"
 #include "poom_ble_spam.h"
 #include "poom_ble_tracker.h"
+#include "poom_nfc_card_ident.h"
 #include "poom_nfc_dump.h"
 #include "sd_card.h"
 
@@ -2287,10 +2288,31 @@ chameleon_link_result_t chameleon_link_remote_scan(const char *rel_dir,
     dump->id.atqa[1] = resp[1U + uid_len + 1U];
     dump->id.sak = resp[1U + uid_len + 2U];
 
-    /* Only ISO14443A Type 2 (SAK 0x00) is saved in this build. */
+    /*
+     * Only ISO14443A Type 2 (SAK 0x00, Ultralight/NTAG) is page-dumped in this
+     * build. Anything else (MIFARE Classic, DESFire, ...) we still identify from
+     * its ATQA/SAK and show on the SCANNED screen, rather than a bare error, so
+     * the user always learns what chip is on the reader.
+     */
     if(dump->id.sak != 0x00U)
     {
-        r = CHAMELEON_LINK_ERR_UNSUPPORTED;
+        if(out_info != NULL)
+        {
+            const uint16_t atqa16 = (uint16_t)(dump->id.atqa[0] |
+                                               ((uint16_t)dump->id.atqa[1] << 8));
+            const nfc_card_type_t ct = nfc_ident_detect_nfca(atqa16, dump->id.sak);
+            (void)memset(out_info, 0, sizeof(*out_info));
+            out_info->uid_len = (uid_len > (uint8_t)sizeof(out_info->uid))
+                                    ? (uint8_t)sizeof(out_info->uid)
+                                    : uid_len;
+            (void)memcpy(out_info->uid, &resp[1], out_info->uid_len);
+            out_info->identified_only = true;
+            /* to_str is at most "MIFARE DESFire (ISO-DEP)" = 24 chars; cap at the
+             * field's 23 usable bytes so the compiler can bound the copy. */
+            (void)snprintf(out_info->type, sizeof(out_info->type), "%.23s",
+                           nfc_ident_card_type_to_str(ct));
+        }
+        r = CHAMELEON_LINK_OK;
         goto restore;
     }
 
