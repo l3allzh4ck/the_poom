@@ -42,6 +42,7 @@
 #include "poom_wifi_karma.h"
 #include "poom_wifi_captive.h"
 #include "poom_wifi_attacks.h"
+#include "menu_wifi_detector_oui.h"
 #include "sd_card.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
@@ -66,6 +67,7 @@ static const uint8_t PP_MAGIC[4] = {'P', 'P', 'T', '1'};
 
 #define PP_MAX_CLIENTS         (8U)      /* clients Evil tracks for a target AP */
 #define PP_MAX_CAUGHT          (8U)
+#define PP_MAX_ALL             (32U)     /* clients the all-area EVIL scan lists */
 
 #define PP_SD_DIR              SD_CARD_PATH "/poom_party"
 #define PP_SD_CLIENTS          PP_SD_DIR "/clients.txt"
@@ -77,6 +79,12 @@ static const uint8_t PP_MAGIC[4] = {'P', 'P', 'T', '1'};
 #endif
 #ifndef BTN_B
 #define BTN_B (1U)
+#endif
+#ifndef BTN_LEFT
+#define BTN_LEFT (2U)
+#endif
+#ifndef BTN_RIGHT
+#define BTN_RIGHT (3U)
 #endif
 #ifndef BTN_UP
 #define BTN_UP (4U)
@@ -120,6 +128,7 @@ typedef enum
     /* Twin */
     PP_SCREEN_TWIN_STATUS,
     /* Evil */
+    PP_SCREEN_EVIL_ALL,       /* all clients in the area (OUI/MAC), pick one  */
     PP_SCREEN_EVIL_SCAN,      /* scanning / pick AP                           */
     PP_SCREEN_EVIL_CLIENTS,   /* pick client(s) on the AP                     */
     PP_SCREEN_EVIL_MODE,      /* targeted vs auto sweep                       */
@@ -153,6 +162,19 @@ static bool s_target_ap_valid = false;
 static uint8_t s_clients[PP_MAX_CLIENTS][6];
 static uint16_t s_client_count = 0U;
 static uint16_t s_client_sel = 0U;
+
+/* All-area client scan (EVIL default): every station seen talking to any AP,
+ * with the AP it is on and the channel it was heard on, so a pick carries
+ * everything deauth needs. Vendor shown by OUI (LEFT toggles to MAC), like the
+ * WIFI DETECT / FOX HUNT client lists. */
+static uint8_t s_all_clients[PP_MAX_ALL][6];
+static uint8_t s_all_bssid[PP_MAX_ALL][6];
+static uint8_t s_all_ch[PP_MAX_ALL];
+static uint16_t s_all_count = 0U;
+static uint16_t s_all_sel = 0U;
+static uint16_t s_all_scroll = 0U;
+static bool s_show_mac = false;         /* false = OUI vendor, true = full MAC  */
+static bool s_evil_broad = false;       /* target came from the all-area scan   */
 static uint8_t s_caught[PP_MAX_CAUGHT][6];
 static uint16_t s_caught_count = 0U;
 static bool s_sweep_mode = false;       /* false = targeted, true = auto sweep */
@@ -301,8 +323,12 @@ static void pp_link_rx_cb_(const esp_now_recv_info_t *info, const uint8_t *data,
     memcpy(&pkt, data, sizeof(pkt));
     if (memcmp(pkt.magic, PP_MAGIC, 4) != 0) return;
 
-    /* Learn/confirm the partner. */
-    if (!s_paired && (pkt.type == PP_MSG_HELLO))
+    /* Learn/confirm the partner. Pair on the first HELLO *or* HEARTBEAT heard
+     * from a partner: whichever POOM hears the other first flips its own beacon
+     * to HEARTBEAT, so the second POOM has to be able to pair on a heartbeat
+     * too - otherwise it would sit on "Searching for the other POOM..." for
+     * ever. */
+    if (!s_paired && ((pkt.type == PP_MSG_HELLO) || (pkt.type == PP_MSG_HEARTBEAT)))
     {
         memcpy(s_partner_mac, info->src_addr, 6);
         s_paired = true;
@@ -449,6 +475,77 @@ static void pp_evil_sniff_clients_(void)
     vTaskDelay(pdMS_TO_TICKS(3000));
     (void)poom_wifi_ctrl_set_promiscuous(false);
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(NULL);
+}
+
+/* All-area client sniff: unlike pp_sniff_rx_cb_ (which only keeps stations
+ * talking to one chosen BSSID), this records every station on any AP, with the
+ * AP it is on and the channel it was heard on. That is what lets EVIL list all
+ * clients in range without picking a network first, and still have the BSSID +
+ * channel a targeted deauth needs. */
+static void pp_sniff_all_rx_cb_(void *buf, wifi_promiscuous_pkt_type_t type)
+{
+    if ((buf == NULL) || (type != WIFI_PKT_DATA)) return;
+    const wifi_promiscuous_pkt_t *p = (const wifi_promiscuous_pkt_t *)buf;
+    if (p->rx_ctrl.sig_len < 24) return;
+    const uint8_t *h = p->payload;
+    const uint8_t fc1 = h[1];
+    const bool to_ds   = (fc1 & 0x01U) != 0U;
+    const bool from_ds = (fc1 & 0x02U) != 0U;
+    const uint8_t *addr1 = &h[4];   /* RA */
+    const uint8_t *addr2 = &h[10];  /* TA */
+
+    const uint8_t *client = NULL;
+    const uint8_t *bssid  = NULL;
+    if (to_ds && !from_ds)      { client = addr2; bssid = addr1; } /* STA -> AP */
+    else if (!to_ds && from_ds) { client = addr1; bssid = addr2; } /* AP -> STA */
+    else return;                                                   /* ad-hoc/WDS/mgmt */
+
+    if ((client[0] & 0x01U) != 0U) return;   /* multicast/broadcast, not a STA */
+    if (pp_mac_eq_(client, bssid)) return;
+
+    const uint8_t ch = p->rx_ctrl.channel;
+    for (uint16_t i = 0U; i < s_all_count; i++)
+    {
+        if (pp_mac_eq_(s_all_clients[i], client))
+        {
+            /* already listed: refresh its AP/channel in case it roamed */
+            memcpy(s_all_bssid[i], bssid, 6);
+            s_all_ch[i] = ch;
+            return;
+        }
+    }
+    if (s_all_count < PP_MAX_ALL)
+    {
+        memcpy(s_all_clients[s_all_count], client, 6);
+        memcpy(s_all_bssid[s_all_count], bssid, 6);
+        s_all_ch[s_all_count] = ch;
+        s_all_count++;
+    }
+}
+
+static void pp_evil_scan_all_clients_(void)
+{
+    s_all_count = 0U;
+    s_all_sel = 0U;
+    s_all_scroll = 0U;
+    (void)poom_wifi_ctrl_set_promiscuous_rx_cb(pp_sniff_all_rx_cb_);
+    (void)poom_wifi_ctrl_set_promiscuous(true);
+    /* two passes across the 2.4 GHz channels, ~220 ms dwell each, so idle
+     * clients that only speak occasionally still get caught. Blocks the caller
+     * for ~5 s (same pattern as pp_evil_sniff_clients_); the draw task keeps
+     * refreshing the count live. */
+    for (uint8_t pass = 0U; pass < 2U; pass++)
+    {
+        for (uint8_t ch = 1U; ch <= 13U; ch++)
+        {
+            (void)poom_wifi_ctrl_set_channel(ch);
+            vTaskDelay(pdMS_TO_TICKS(220));
+        }
+    }
+    (void)poom_wifi_ctrl_set_promiscuous(false);
+    (void)poom_wifi_ctrl_set_promiscuous_rx_cb(NULL);
+    /* back to the control channel so ESP-NOW heartbeats keep reaching Twin */
+    (void)poom_wifi_ctrl_set_channel(s_op_channel);
 }
 
 static void pp_evil_start_targeted_(void)
@@ -665,6 +762,73 @@ static void pp_draw_twin_(void)
     poom_arduboy_display();
 }
 
+static void pp_draw_evil_all_(void)
+{
+    char line[22];
+    (void)snprintf(line, sizeof(line), "CLIENTS %u", (unsigned)s_all_count);
+    pp_header_(line);
+    if (s_all_count == 0U)
+    {
+        poom_arduboy_set_cursor(6, 24);
+        (void)poom_arduboy_print(F("No clients seen."));
+        poom_arduboy_set_cursor(6, 34);
+        (void)poom_arduboy_print(F("A or R: scan again"));
+    }
+    else
+    {
+        if (s_all_sel < s_all_scroll) s_all_scroll = s_all_sel;
+        if (s_all_sel >= s_all_scroll + 4U) s_all_scroll = (uint16_t)(s_all_sel - 3U);
+        for (uint16_t row = 0U; row < 4U; row++)
+        {
+            uint16_t idx = (uint16_t)(s_all_scroll + row);
+            if (idx >= s_all_count) break;
+            int16_t y = (int16_t)(13 + row * 10);
+            const uint8_t *m = s_all_clients[idx];
+            if (s_show_mac)
+            {
+                (void)snprintf(line, sizeof(line),
+                               "%02X%02X%02X%02X%02X%02X c%u",
+                               m[0], m[1], m[2], m[3], m[4], m[5],
+                               (unsigned)s_all_ch[idx]);
+            }
+            else if (menu_wifi_detector_oui_is_random(m))
+            {
+                /* locally-administered (randomized/private) MAC - no vendor */
+                (void)snprintf(line, sizeof(line), "~random %02X%02X c%u",
+                               m[4], m[5], (unsigned)s_all_ch[idx]);
+            }
+            else
+            {
+                const char *vendor = menu_wifi_detector_oui_vendor(m);
+                if (vendor != NULL)
+                {
+                    (void)snprintf(line, sizeof(line), "%.11s %02X%02X",
+                                   vendor, m[4], m[5]);
+                }
+                else
+                {
+                    /* real OUI but not in the table: show OUI + tail */
+                    (void)snprintf(line, sizeof(line), "%02X%02X%02X %02X%02X",
+                                   m[0], m[1], m[2], m[4], m[5]);
+                }
+            }
+            poom_arduboy_set_cursor(2, y);
+            (void)poom_arduboy_print(line);
+            if (idx == s_all_sel)
+            {
+                poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, 9, INVERT);
+            }
+        }
+    }
+    poom_arduboy_set_cursor(0, 56);
+    (void)poom_arduboy_print((s_all_count > 0U) ? F("A:PICK") : F("A:SCAN"));
+    poom_arduboy_set_cursor(44, 56);
+    (void)poom_arduboy_print(s_show_mac ? F("L:OUI") : F("L:MAC"));
+    poom_arduboy_set_cursor(82, 56);
+    (void)poom_arduboy_print(F("R:RE B:AP"));
+    poom_arduboy_display();
+}
+
 static void pp_draw_evil_scan_(void)
 {
     char line[22];
@@ -793,6 +957,7 @@ static void pp_draw_(void)
         case PP_SCREEN_PAIRING:       pp_draw_pairing_();       break;
         case PP_SCREEN_ROLE:          pp_draw_role_();          break;
         case PP_SCREEN_TWIN_STATUS:   pp_draw_twin_();          break;
+        case PP_SCREEN_EVIL_ALL:      pp_draw_evil_all_();      break;
         case PP_SCREEN_EVIL_SCAN:     pp_draw_evil_scan_();     break;
         case PP_SCREEN_EVIL_CLIENTS:  pp_draw_evil_clients_();  break;
         case PP_SCREEN_EVIL_MODE:     pp_draw_evil_mode_();     break;
@@ -816,11 +981,17 @@ static void pp_task_(void *arg)
 
         uint32_t now = pp_now_ms_();
 
-        /* heartbeat/pairing beacon */
+        /* heartbeat/pairing beacon. Keep broadcasting HELLO until we have left
+         * the pairing screens, not merely until *we* have paired: the POOM that
+         * pairs first must keep advertising so its partner can pair too. */
         if (s_link_up && (now - last_hb > 1000U))
         {
             last_hb = now;
-            pp_send_(s_paired ? PP_MSG_HEARTBEAT : PP_MSG_HELLO, s_op_channel, NULL, NULL);
+            bool still_pairing = (!s_paired) ||
+                                 (s_screen == PP_SCREEN_CONFIRM) ||
+                                 (s_screen == PP_SCREEN_PAIRING);
+            pp_send_(still_pairing ? PP_MSG_HELLO : PP_MSG_HEARTBEAT,
+                     s_op_channel, NULL, NULL);
         }
 
         if (s_role == PP_ROLE_TWIN && s_screen == PP_SCREEN_TWIN_STATUS)
@@ -955,7 +1126,9 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                 else
                 {
                     s_role = PP_ROLE_EVIL;
-                    s_screen = PP_SCREEN_EVIL_SCAN;
+                    s_show_mac = false;
+                    pp_evil_scan_all_clients_();   /* broad: all clients in range */
+                    s_screen = PP_SCREEN_EVIL_ALL;
                 }
             }
             else if (b.button == BTN_B) s_screen = PP_SCREEN_PAIRING;
@@ -968,6 +1141,33 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                 s_role = PP_ROLE_NONE;
                 s_screen = PP_SCREEN_ROLE;
             }
+            break;
+
+        case PP_SCREEN_EVIL_ALL:
+            if (b.button == BTN_UP && s_all_sel > 0U) s_all_sel--;
+            else if (b.button == BTN_DOWN && (s_all_sel + 1U) < s_all_count) s_all_sel++;
+            else if (b.button == BTN_LEFT) s_show_mac = !s_show_mac;
+            else if (b.button == BTN_RIGHT) pp_evil_scan_all_clients_();
+            else if (b.button == BTN_A)
+            {
+                if (s_all_count == 0U) { pp_evil_scan_all_clients_(); }
+                else
+                {
+                    /* build a deauth target from the chosen client's AP; the
+                     * sweep set is just this one client in the broad path. */
+                    memset(&s_target_ap, 0, sizeof(s_target_ap));
+                    memcpy(s_target_ap.bssid, s_all_bssid[s_all_sel], 6);
+                    s_target_ap.primary = s_all_ch[s_all_sel];
+                    s_target_ap_valid = true;
+                    s_client_count = 1U;
+                    memcpy(s_clients[0], s_all_clients[s_all_sel], 6);
+                    s_client_sel = 0U;
+                    s_evil_broad = true;
+                    s_screen = PP_SCREEN_EVIL_MODE;
+                }
+            }
+            /* B drops into the by-network flow (pick an AP, then its clients). */
+            else if (b.button == BTN_B) s_screen = PP_SCREEN_EVIL_SCAN;
             break;
 
         case PP_SCREEN_EVIL_SCAN:
@@ -993,7 +1193,7 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
             else if (b.button == BTN_A)
             {
                 if (s_client_count == 0U) pp_evil_sniff_clients_();
-                else s_screen = PP_SCREEN_EVIL_MODE;
+                else { s_evil_broad = false; s_screen = PP_SCREEN_EVIL_MODE; }
             }
             else if (b.button == BTN_B) s_screen = PP_SCREEN_EVIL_SCAN;
             break;
@@ -1012,7 +1212,8 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                 pp_evil_start_targeted_();
                 s_screen = PP_SCREEN_EVIL_RUN;
             }
-            else if (b.button == BTN_B) s_screen = PP_SCREEN_EVIL_CLIENTS;
+            else if (b.button == BTN_B)
+                s_screen = s_evil_broad ? PP_SCREEN_EVIL_ALL : PP_SCREEN_EVIL_CLIENTS;
             break;
 
         case PP_SCREEN_EVIL_RUN:
@@ -1021,7 +1222,7 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
             {
                 pp_evil_stop_();
                 s_guard = false;
-                s_screen = PP_SCREEN_EVIL_SCAN;
+                s_screen = s_evil_broad ? PP_SCREEN_EVIL_ALL : PP_SCREEN_EVIL_SCAN;
             }
             break;
 
@@ -1077,6 +1278,8 @@ void menu_poom_party_init(void)
     s_ap_count = 0U; s_ap_sel = 0U; s_ap_scroll = 0U;
     s_target_ap_valid = false;
     s_client_count = 0U; s_client_sel = 0U;
+    s_all_count = 0U; s_all_sel = 0U; s_all_scroll = 0U;
+    s_show_mac = false; s_evil_broad = false;
     s_caught_count = 0U;
     s_sweep_mode = false; s_sweep_cycle = 0U; s_sweep_idx = 0U;
     s_evil_running = false; s_guard = false; s_deauth_pulses = 0U;
