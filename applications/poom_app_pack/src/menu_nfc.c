@@ -43,6 +43,7 @@
 #include "poom_ui_keyboard.h"
 #include "poom_wifi_ctrl.h"
 #include "sd_card.h"
+#include "nvs.h"
 #include "chameleon_link.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
@@ -530,6 +531,21 @@ static void menu_nfc_draw_frame_(const char *title)
     poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
 
     poom_arduboy_draw_rect(0, BOX_Y, ARDUBOY_WIDTH, BOX_H, WHITE);
+}
+
+/*
+ * Same inverted header as menu_nfc_draw_frame_ but without the white outline.
+ * The CHAMELEON app's menu and list screens use this so they match the
+ * borderless main POOM menu; scanning and tag/result screens keep the border.
+ */
+static void menu_nfc_draw_menu_frame_(const char *title)
+{
+    poom_arduboy_clear();
+    poom_arduboy_set_text_size(1);
+
+    poom_arduboy_set_cursor(46, 2);
+    (void)poom_arduboy_print(title ? title : "NFC");
+    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
 }
 
 /**
@@ -2745,14 +2761,247 @@ static void menu_nfc_cham_device_run_(void)
 
 #define CHAM_MENU_COUNT (5U)
 
+/*
+ * CHAMELEON menu order. The user presses R in the menu to pick up the selected
+ * entry, Up/Down to move it, A to save, B to cancel. The order is kept as a
+ * permutation of the entry indices below. NVS is the primary copy (so the menu
+ * never waits on the card); a small SD text file, matched by label, brings the
+ * order back after an NVS erase or a full reflash, exactly like the main menu.
+ */
+static const char *const s_cham_menu_labels[CHAM_MENU_COUNT] = {
+    "READ SLOT", "SEND A TAG", "REMOTE SCAN", "SLOTS", "DEVICE"};
+static uint8_t s_cham_order[CHAM_MENU_COUNT];
+static uint8_t s_cham_order_backup[CHAM_MENU_COUNT];
+static bool    s_cham_reordering = false;
+static bool    s_cham_order_loaded = false;
+
+#define CHAM_ORDER_NVS_NS  "nfc_cham"
+#define CHAM_ORDER_NVS_KEY "menu_order"
+#define CHAM_ORDER_SD_DIR  "/poom"
+#define CHAM_ORDER_SD_FILE SD_CARD_PATH "/poom/cham_order.txt"
+#define CHAM_ORDER_SD_TMP  SD_CARD_PATH "/poom/cham_order.tmp"
+
+static void cham_order_defaults_(void)
+{
+    for(uint8_t i = 0U; i < CHAM_MENU_COUNT; i++)
+    {
+        s_cham_order[i] = i;
+    }
+}
+
+static bool cham_order_valid_(void)
+{
+    uint8_t seen = 0U;
+    for(uint8_t i = 0U; i < CHAM_MENU_COUNT; i++)
+    {
+        const uint8_t v = s_cham_order[i];
+        if((v >= CHAM_MENU_COUNT) || ((seen & (uint8_t)(1U << v)) != 0U))
+        {
+            return false;
+        }
+        seen |= (uint8_t)(1U << v);
+    }
+    return true;
+}
+
+/* Display position -> entry index in s_cham_menu_labels. */
+static uint8_t cham_order_index_(uint8_t position)
+{
+    return (position < CHAM_MENU_COUNT) ? s_cham_order[position] : position;
+}
+
+static void cham_order_swap_(uint8_t a, uint8_t b)
+{
+    if((a < CHAM_MENU_COUNT) && (b < CHAM_MENU_COUNT))
+    {
+        const uint8_t tmp = s_cham_order[a];
+        s_cham_order[a] = s_cham_order[b];
+        s_cham_order[b] = tmp;
+    }
+}
+
+static bool cham_order_sd_ready_(void)
+{
+    if(sd_card_is_not_mounted())
+    {
+        sd_card_begin();
+        if(sd_card_mount() != ESP_OK)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Writes the current order to the SD card, one label per line. */
+static void cham_order_backup_to_sd_(void)
+{
+    FILE *f;
+    bool ok;
+
+    if(!cham_order_sd_ready_())
+    {
+        return;
+    }
+    (void)sd_card_create_dir(CHAM_ORDER_SD_DIR);
+    f = fopen(CHAM_ORDER_SD_TMP, "w");
+    if(f == NULL)
+    {
+        return;
+    }
+    ok = fputs("# POOM Chameleon menu order; restored when NVS is lost.\n", f) >= 0;
+    for(uint8_t pos = 0U; ok && (pos < CHAM_MENU_COUNT); pos++)
+    {
+        ok = fprintf(f, "%s\n", s_cham_menu_labels[cham_order_index_(pos)]) >= 0;
+    }
+    if(fclose(f) != 0)
+    {
+        ok = false;
+    }
+    if(ok)
+    {
+        /* FAT cannot rename over an existing file. */
+        (void)remove(CHAM_ORDER_SD_FILE);
+        (void)rename(CHAM_ORDER_SD_TMP, CHAM_ORDER_SD_FILE);
+    }
+    else
+    {
+        (void)remove(CHAM_ORDER_SD_TMP);
+    }
+}
+
+/*
+ * Restores the order from the SD backup, matched by label so a firmware that
+ * adds or removes entries keeps the order of the ones that remain. Entries the
+ * file does not name are appended in default order. Returns true on success.
+ */
+static bool cham_order_restore_from_sd_(void)
+{
+    FILE *f;
+    char line[40];
+    uint8_t pos = 0U;
+    uint8_t used = 0U;
+    bool found_any = false;
+
+    if(!cham_order_sd_ready_())
+    {
+        return false;
+    }
+    f = fopen(CHAM_ORDER_SD_FILE, "r");
+    if(f == NULL)
+    {
+        f = fopen(CHAM_ORDER_SD_TMP, "r");
+    }
+    if(f == NULL)
+    {
+        return false;
+    }
+    while((pos < CHAM_MENU_COUNT) && (fgets(line, sizeof(line), f) != NULL))
+    {
+        size_t len = strlen(line);
+        while((len > 0U) && ((line[len - 1U] == '\n') || (line[len - 1U] == '\r') ||
+                             (line[len - 1U] == ' ')))
+        {
+            line[--len] = '\0';
+        }
+        if((len == 0U) || (line[0] == '#'))
+        {
+            continue;
+        }
+        for(uint8_t i = 0U; i < CHAM_MENU_COUNT; i++)
+        {
+            if(((used & (uint8_t)(1U << i)) == 0U) &&
+               (strcmp(line, s_cham_menu_labels[i]) == 0))
+            {
+                s_cham_order[pos++] = i;
+                used |= (uint8_t)(1U << i);
+                found_any = true;
+                break;
+            }
+        }
+    }
+    (void)fclose(f);
+    if(!found_any)
+    {
+        return false;
+    }
+    for(uint8_t i = 0U; i < CHAM_MENU_COUNT; i++)
+    {
+        if((used & (uint8_t)(1U << i)) == 0U)
+        {
+            s_cham_order[pos++] = i;
+        }
+    }
+    if(!cham_order_valid_())
+    {
+        cham_order_defaults_();
+        return false;
+    }
+    return true;
+}
+
+static void cham_order_save_nvs_(void)
+{
+    nvs_handle_t h;
+    if(!cham_order_valid_())
+    {
+        return;
+    }
+    if(nvs_open(CHAM_ORDER_NVS_NS, NVS_READWRITE, &h) == ESP_OK)
+    {
+        if(nvs_set_blob(h, CHAM_ORDER_NVS_KEY, s_cham_order, CHAM_MENU_COUNT) == ESP_OK)
+        {
+            (void)nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+}
+
+/* Loads the order once per boot: NVS first, then the SD backup, then defaults. */
+static void cham_order_load_(void)
+{
+    nvs_handle_t h;
+    bool have = false;
+
+    s_cham_order_loaded = true;
+    cham_order_defaults_();
+    if(nvs_open(CHAM_ORDER_NVS_NS, NVS_READONLY, &h) == ESP_OK)
+    {
+        size_t n = CHAM_MENU_COUNT;
+        if((nvs_get_blob(h, CHAM_ORDER_NVS_KEY, s_cham_order, &n) == ESP_OK) &&
+           (n == CHAM_MENU_COUNT) && cham_order_valid_())
+        {
+            have = true;
+        }
+        else
+        {
+            cham_order_defaults_();
+        }
+        nvs_close(h);
+    }
+    if(!have)
+    {
+        /* NVS missing/erased (e.g. after a full flash): fall back to the SD
+         * backup and, if it restored, write it to NVS so later boots skip SD. */
+        if(cham_order_restore_from_sd_())
+        {
+            cham_order_save_nvs_();
+        }
+    }
+}
+
+static void cham_order_save_(void)
+{
+    cham_order_save_nvs_();
+    cham_order_backup_to_sd_();
+}
+
 static void menu_nfc_draw_cham_menu_(void)
 {
-    static const char* const labels[CHAM_MENU_COUNT] = {
-        "READ SLOT", "SEND A TAG", "REMOTE SCAN", "SLOTS", "DEVICE"};
     const uint8_t sel = (s_cham_menu_sel < CHAM_MENU_COUNT) ? s_cham_menu_sel : 0U;
     uint8_t first = 0U;
 
-    menu_nfc_draw_frame_("CHAMELEON");
+    menu_nfc_draw_menu_frame_("CHAMELEON");
     /* Window of three rows so the last line never dips into the A/B bar. */
     if(sel >= 3U)
     {
@@ -2766,17 +3015,33 @@ static void menu_nfc_draw_cham_menu_(void)
     {
         const uint8_t i = (uint8_t)(first + r);
         const int16_t y = (int16_t)(LIST_Y0 + r * ROW_STEP);
-        poom_arduboy_set_cursor(4, y);
-        (void)poom_arduboy_print(labels[i]);
+        const bool picked = (i == sel) && s_cham_reordering;
+        poom_arduboy_set_cursor(picked ? 10 : 4, y);
+        (void)poom_arduboy_print(s_cham_menu_labels[cham_order_index_(i)]);
+        if(picked)
+        {
+            poom_arduboy_set_cursor(2, y);
+            (void)poom_arduboy_print(F(">"));
+        }
         if(i == sel)
         {
             poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
         }
     }
     poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SEL"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
+    (void)poom_arduboy_print(s_cham_reordering ? F("A:SAVE") : F("A:SEL"));
+    if(s_cham_reordering)
+    {
+        poom_arduboy_set_cursor(72, 56);
+        (void)poom_arduboy_print(F("B:CANCEL"));
+    }
+    else
+    {
+        poom_arduboy_set_cursor(42, 56);
+        (void)poom_arduboy_print(F("R:MOVE"));
+        poom_arduboy_set_cursor(90, 56);
+        (void)poom_arduboy_print(F("B:BACK"));
+    }
     poom_arduboy_display();
 }
 
@@ -2787,7 +3052,7 @@ static void menu_nfc_draw_cham_manage_(void)
     char label[CHAMELEON_SLOT_NICK_MAX + 1];
     uint8_t first = 0U;
 
-    menu_nfc_draw_frame_("SLOTS");
+    menu_nfc_draw_menu_frame_("SLOTS");
     if(s_cham_slot >= 3U)
     {
         first = (uint8_t)(s_cham_slot - 2U);
@@ -2831,7 +3096,7 @@ static void menu_nfc_draw_cham_slot_actions_(void)
 
     /* "SLOT <n>": n is 1..8, so at most "SLOT 8" = 6 chars, fits title's 12. */
     (void)snprintf(title, sizeof(title), "SLOT %u", (unsigned)(s_cham_slot + 1U));
-    menu_nfc_draw_frame_(title);
+    menu_nfc_draw_menu_frame_(title);
 
     if(s_cham_act_sel >= 3U)
     {
@@ -2878,7 +3143,7 @@ static void menu_nfc_draw_cham_device_(void)
     char line[24];
     const char* fw = chameleon_link_fw_version();
 
-    menu_nfc_draw_frame_("DEVICE");
+    menu_nfc_draw_menu_frame_("DEVICE");
 
     (void)snprintf(line, sizeof(line), "Link: %s",
                    chameleon_link_is_connected() ? "connected" : "down");
@@ -2915,7 +3180,7 @@ static void menu_nfc_draw_cham_slot_(void)
     char label[CHAMELEON_SLOT_NICK_MAX + 1];
     uint8_t first = 0U;
 
-    menu_nfc_draw_frame_("READ SLOT");
+    menu_nfc_draw_menu_frame_("READ SLOT");
     /* Three rows only, so the last line never dips into the A/B bar. */
     if(s_cham_slot >= 3U)
     {
@@ -3012,17 +3277,12 @@ static void menu_nfc_draw_cham_scan_result_(void)
         }
     }
 
-    /* Row 1: chip type, flagged as a likely Amiibo when it looks like one. */
-    if(s_cham_scan_info.is_amiibo)
-    {
-        (void)snprintf(line, sizeof(line), "%.11s  AMIIBO?",
-                       (s_cham_scan_info.type[0] != '\0') ? s_cham_scan_info.type : "Type 2");
-    }
-    else
-    {
-        (void)snprintf(line, sizeof(line), "%.20s",
-                       (s_cham_scan_info.type[0] != '\0') ? s_cham_scan_info.type : "Type 2 tag");
-    }
+    /* Row 1: the confirmed chip type only. We never guess "Amiibo" here: a blank
+     * NTAG215 carries the same capability container as a real one, so the CC is
+     * not proof, and there is no on-device way to verify the signature. Showing
+     * the plain chip type keeps the screen to what the scan actually knows. */
+    (void)snprintf(line, sizeof(line), "%.20s",
+                   (s_cham_scan_info.type[0] != '\0') ? s_cham_scan_info.type : "Type 2 tag");
     poom_arduboy_set_cursor(4, 13);
     (void)poom_arduboy_print(line);
 
@@ -7745,7 +8005,13 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(s_state == MENU_NFC_STATE_CHAM_MENU)
         {
-            if(s_cham_top_level)
+            if(s_cham_reordering)
+            {
+                /* Cancel the move: put the order back the way it was. */
+                memcpy(s_cham_order, s_cham_order_backup, sizeof(s_cham_order));
+                s_cham_reordering = false;
+            }
+            else if(s_cham_top_level)
             {
                 s_menu_nfc_exit_requested = true;
             }
@@ -7968,6 +8234,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             else if (s_opt == MENU_NFC_OPT_CHAMELEON)
             {
                 s_cham_menu_sel = 0U;
+                s_cham_reordering = false;
                 s_state = MENU_NFC_STATE_CHAM_MENU;
             }
         }
@@ -8122,48 +8389,73 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if((ev.button == BTN_UP) && (s_cham_menu_sel > 0U))
         {
+            if(s_cham_reordering)
+            {
+                /* Carry the picked entry up with the cursor. */
+                cham_order_swap_(s_cham_menu_sel, (uint8_t)(s_cham_menu_sel - 1U));
+            }
             s_cham_menu_sel--;
         }
         else if((ev.button == BTN_DOWN) && (s_cham_menu_sel + 1U < CHAM_MENU_COUNT))
         {
+            if(s_cham_reordering)
+            {
+                cham_order_swap_(s_cham_menu_sel, (uint8_t)(s_cham_menu_sel + 1U));
+            }
             s_cham_menu_sel++;
+        }
+        else if((ev.button == BTN_RIGHT) && !s_cham_reordering)
+        {
+            /* Pick up the selected entry to move it (R, like the main menu). */
+            memcpy(s_cham_order_backup, s_cham_order, sizeof(s_cham_order));
+            s_cham_reordering = true;
         }
         else if(ev.button == BTN_A)
         {
-            s_menu_nfc_scan_cancel_requested = false;
-            if(s_cham_menu_sel == 0U)
+            if(s_cham_reordering)
             {
-                s_state = MENU_NFC_STATE_CHAM_SLOT_LOAD;
-            }
-            else if(s_cham_menu_sel == 1U)
-            {
-                /* Send a saved NFC tag: browse /nfc in send mode, like USE > SEND. */
-                if(menu_nfc_amiibo_ctx_acquire_())
-                {
-                    s_cham_send_active = true;
-                    s_amiibo->tags_mode = true;
-                    s_amiibo->send_mode = true;
-                    (void)snprintf(s_amiibo->dir, sizeof(s_amiibo->dir), "%s", MENU_NFC_TAGS_DIR);
-                    menu_nfc_fav_load_();
-                    menu_nfc_amiibo_load_files_(NULL);
-                    s_state = MENU_NFC_STATE_AMIIBO_LIST;
-                }
-                else
-                {
-                    menu_nfc_set_info_return_("Out of memory", "", MENU_NFC_STATE_CHAM_MENU);
-                }
-            }
-            else if(s_cham_menu_sel == 2U)
-            {
-                s_state = MENU_NFC_STATE_CHAM_SCANNING;
-            }
-            else if(s_cham_menu_sel == 3U)
-            {
-                s_state = MENU_NFC_STATE_CHAM_MANAGE_LOAD;
+                /* Keep the new order (NVS + SD backup) and leave reorder mode. */
+                cham_order_save_();
+                s_cham_reordering = false;
             }
             else
             {
-                s_state = MENU_NFC_STATE_CHAM_DEVICE_LOAD;
+                const uint8_t pick = cham_order_index_(s_cham_menu_sel);
+                s_menu_nfc_scan_cancel_requested = false;
+                if(pick == 0U)
+                {
+                    s_state = MENU_NFC_STATE_CHAM_SLOT_LOAD;
+                }
+                else if(pick == 1U)
+                {
+                    /* Send a saved NFC tag: browse /nfc in send mode, like USE > SEND. */
+                    if(menu_nfc_amiibo_ctx_acquire_())
+                    {
+                        s_cham_send_active = true;
+                        s_amiibo->tags_mode = true;
+                        s_amiibo->send_mode = true;
+                        (void)snprintf(s_amiibo->dir, sizeof(s_amiibo->dir), "%s", MENU_NFC_TAGS_DIR);
+                        menu_nfc_fav_load_();
+                        menu_nfc_amiibo_load_files_(NULL);
+                        s_state = MENU_NFC_STATE_AMIIBO_LIST;
+                    }
+                    else
+                    {
+                        menu_nfc_set_info_return_("Out of memory", "", MENU_NFC_STATE_CHAM_MENU);
+                    }
+                }
+                else if(pick == 2U)
+                {
+                    s_state = MENU_NFC_STATE_CHAM_SCANNING;
+                }
+                else if(pick == 3U)
+                {
+                    s_state = MENU_NFC_STATE_CHAM_MANAGE_LOAD;
+                }
+                else
+                {
+                    s_state = MENU_NFC_STATE_CHAM_DEVICE_LOAD;
+                }
             }
         }
         menu_nfc_request_redraw_();
@@ -8987,6 +9279,11 @@ static void menu_nfc_launch_(menu_nfc_state_t start_state, bool top_level_cham)
     s_cham_send_active = false;
     s_cham_scan_path[0] = '\0';
     s_cham_menu_sel = 0U;
+    s_cham_reordering = false;
+    if(!s_cham_order_loaded)
+    {
+        cham_order_load_();
+    }
     s_state = start_state;
     s_opt = MENU_NFC_OPT_SCAN;
 
