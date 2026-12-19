@@ -649,7 +649,15 @@ void chameleon_link_close(void)
     {
         return;
     }
+    /* Clear our callbacks first so no scan-result/GATTC callback runs into a
+     * half-torn-down stack. Then explicitly stop any active BLE scan and let
+     * in-flight host events drain before the (heavy) stack teardown below.
+     * Cancelling (B) during the "Looking for it" scan used to call
+     * poom_ble_gatt_client_stop() - which disables and deinits bluedroid - while
+     * a scan-result callback was still in flight, which rebooted the device. */
     poom_ble_gatt_client_set_callbacks(empty_cb);
+    (void)esp_ble_gap_stop_scanning();
+    vTaskDelay(pdMS_TO_TICKS(60));
     (void)poom_ble_gatt_client_stop();
     poom_ble_gatt_client_set_remote_bda(NULL);
     s_link.started = false;

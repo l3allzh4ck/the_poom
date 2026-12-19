@@ -79,6 +79,11 @@ static const uint8_t PP_MAGIC[4] = {'P', 'P', 'T', '1'};
 #define PP_SD_DNS              PP_SD_DIR "/dns.txt"
 #define PP_SD_HTTP             PP_SD_DIR "/http.txt"
 
+/* Custom captive-portal page (Twin "Custom Page: ON"). Served verbatim when
+ * present; the captive root handler falls back to the built-in page if the file
+ * is missing, so ON is always safe. */
+#define PP_PORTAL_PATH         SD_CARD_PATH "/poom/portal.html"
+
 #ifndef BTN_A
 #define BTN_A (0U)
 #endif
@@ -210,6 +215,7 @@ static bool s_passthrough = false;      /* NAPT enabled and uplink has IP      *
 static bool s_passthrough_tried = false;
 static uint8_t s_twin_client[6] = {0};
 static bool s_twin_have_client = false;
+static bool s_twin_custom_page = false;  /* Twin "Custom Page: ON/OFF", default OFF */
 
 /* Target hand-off from Evil: the client MAC Evil said it is pushing onto the
  * clone (PP_MSG_TARGETING). Shown on the Twin screen so it is clear the two
@@ -394,9 +400,17 @@ static void pp_link_rx_cb_(const esp_now_recv_info_t *info, const uint8_t *data,
             pkt.ssid[32] = '\0';
             break;
         case PP_MSG_CLIENT_JOINED:
-            /* Evil: Twin caught this client. Record it; the task loop stops
-             * pushing it and switches to Guard via the caught set. */
+            /* Evil: Twin caught a client on the clone. Record it, and if we are
+             * actively deauthing a single target, treat it as the catch and hold
+             * deauth now - don't wait for the heartbeat CAUGHT, and don't require
+             * the clone-side MAC to equal the deauth target's, because a modern
+             * client joins an open SSID with a randomised MAC. */
             pp_add_caught_(pkt.client);
+            if (s_role == PP_ROLE_EVIL && s_evil_running && !s_sweep_mode)
+            {
+                s_evil_target_caught = true;
+                s_evil_resume_req = false;
+            }
             break;
         case PP_MSG_TARGETING:
             /* Twin: Evil told us which client it is pushing onto the clone.
@@ -533,6 +547,12 @@ static void pp_evil_sniff_clients_(void)
     s_scan_pass = 1U;
     s_scan_ch = (uint8_t)s_target_ap.primary;
     (void)poom_wifi_ctrl_set_channel((uint8_t)s_target_ap.primary);
+    /* Force a mgmt+data filter so a narrow filter left by a previous deauth or
+     * scan can't starve this sniff of the client data frames it needs. */
+    wifi_promiscuous_filter_t filt;
+    filt.filter_mask = (uint32_t)(WIFI_PROMIS_FILTER_MASK_MGMT |
+                                  WIFI_PROMIS_FILTER_MASK_DATA);
+    (void)esp_wifi_set_promiscuous_filter(&filt);
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(pp_sniff_rx_cb_);
     (void)poom_wifi_ctrl_set_promiscuous(true);
     /* short dwell to gather clients; blocks the task briefly */
@@ -679,6 +699,18 @@ static void pp_evil_stop_(void)
 {
     poom_wifi_attacks_stop();
     s_evil_running = false;
+    /* The deauth task leaves promiscuous mode ON, parked on the target AP's
+     * channel, with whatever promiscuous filter it last used. If we don't undo
+     * that, the next client scan starts on a half-configured radio and finds
+     * nothing (the "re-scan detects no devices after a deauth" bug). Reset to a
+     * clean state: promiscuous off, no rx callback, filter wide open, and back
+     * on the operating channel so ESP-NOW heartbeats reach Twin again. */
+    (void)poom_wifi_ctrl_set_promiscuous(false);
+    (void)poom_wifi_ctrl_set_promiscuous_rx_cb(NULL);
+    wifi_promiscuous_filter_t filt;
+    filt.filter_mask = WIFI_PROMIS_FILTER_MASK_ALL;
+    (void)esp_wifi_set_promiscuous_filter(&filt);
+    (void)poom_wifi_ctrl_set_channel(s_op_channel);
 }
 
 /* ========================================================================== */
@@ -709,32 +741,32 @@ static void pp_twin_poll_clients_(void)
     {
         return;
     }
+    bool any_online = false;
     for (size_t i = 0U; i < count; i++)
     {
         if (!clients[i].online) continue;
-        if (!s_twin_target_acquired || !pp_mac_eq_(clients[i].mac, s_twin_client))
+        any_online = true;
+        /* Announce each newly seen client once: record it, log it, and tell
+         * Evil. Keyed off "new on the clone", not a MAC match, because a client
+         * joins the open clone with a randomised MAC. */
+        if (!pp_is_caught_(clients[i].mac))
         {
-            /* a client is on the clone: announce the (first/newest) catch */
-            if (!pp_is_caught_(clients[i].mac))
+            memcpy(s_twin_client, clients[i].mac, 6);
+            s_twin_target_acquired = true;
+            pp_add_caught_(clients[i].mac);
+            if (s_twin_from_evil_valid && pp_mac_eq_(clients[i].mac, s_twin_from_evil))
             {
-                memcpy(s_twin_client, clients[i].mac, 6);
-                s_twin_have_client = true;
-                s_twin_target_acquired = true;
-                pp_add_caught_(clients[i].mac);
-                if (s_twin_from_evil_valid && pp_mac_eq_(clients[i].mac, s_twin_from_evil))
-                {
-                    s_twin_got_target = true;
-                }
-                (void)poom_wifi_karma_get_active_ssid(s_twin_ssid, sizeof(s_twin_ssid));
-                pp_log_client_caught_(clients[i].mac, s_twin_ssid);
-                pp_send_(PP_MSG_CLIENT_JOINED, s_op_channel, clients[i].mac, NULL);
+                s_twin_got_target = true;
             }
+            (void)poom_wifi_karma_get_active_ssid(s_twin_ssid, sizeof(s_twin_ssid));
+            pp_log_client_caught_(clients[i].mac, s_twin_ssid);
+            pp_send_(PP_MSG_CLIENT_JOINED, s_op_channel, clients[i].mac, NULL);
         }
     }
-    if (count == 0U)
-    {
-        s_twin_have_client = false;
-    }
+    /* Live presence of *any* client on the clone, recomputed every poll so a
+     * client that leaves and rejoins flips this back correctly. This drives
+     * Evil's hold/resume and the Twin connection indicator. */
+    s_twin_have_client = any_online;
 
     /* Recompute whether the designated target (the client Evil is pushing) is
      * currently on the clone. This is what tells Evil to hold or resume deauth,
@@ -767,6 +799,8 @@ static esp_err_t pp_twin_start_(void)
     s_twin_from_evil_valid = false;
     s_twin_got_target = false;
     s_uplink_connecting = false;
+    s_twin_custom_page = false;            /* default to the built-in page */
+    poom_wifi_captive_apply_saved_portal(); /* ensure the normal/default page */
     return ESP_OK;
 }
 
@@ -897,52 +931,48 @@ static void pp_draw_twin_(void)
     if (s_twin_ssid[0] != '\0') { (void)snprintf(line, sizeof(line), "Cloning %.12s", s_twin_ssid); (void)poom_arduboy_print(line); }
     else                        (void)poom_arduboy_print(F("Waiting for probe"));
 
-    /* channel + security + link + pass-through state. The clone always
-     * broadcasts OPEN, so a WPA2 target will not auto-roam to it - surfacing
-     * OPEN here is the cue for why roaming only works against open targets. */
-    (void)snprintf(line, sizeof(line), "CH%u OPEN %s %s",
-                   (unsigned)s_op_channel,
-                   s_paired ? "LINK" : "solo",
-                   s_passthrough ? "PASS" : "clone");
-    poom_arduboy_set_cursor(0, 23);
+    /* channel + security + link. The clone always broadcasts OPEN, so a WPA2
+     * target will not auto-roam to it - surfacing OPEN here is the cue for why
+     * roaming only works against open targets. */
+    (void)snprintf(line, sizeof(line), "CH%u OPEN %s",
+                   (unsigned)s_op_channel, s_paired ? "LINK" : "solo");
+    poom_arduboy_set_cursor(0, 24);
     (void)poom_arduboy_print(line);
 
-    /* the hand-off: the client Evil told us (over ESP-NOW) it is pushing. */
-    if (s_twin_from_evil_valid)
+    /* Who is on the clone. "GOT TARGET" is the exact hand-off client matching;
+     * with a randomised join MAC it usually shows the generic "connected". */
+    if (s_twin_got_target && s_twin_have_client)
     {
-        pp_short_id_(id, sizeof(id), s_twin_from_evil);
-        (void)snprintf(line, sizeof(line), "Catch %.15s", id);
-    }
-    else
-    {
-        (void)snprintf(line, sizeof(line), "Catch: none yet");
-    }
-    poom_arduboy_set_cursor(0, 33);
-    (void)poom_arduboy_print(line);
-
-    /* who is actually on the clone, and whether it is the hand-off target.
-     * Once the target has been caught, track whether it is still here: it
-     * flips to "TARGET LEFT" when the client drops (e.g. reconnects to its
-     * real Wi-Fi), which is also what tells Evil to resume. */
-    if (s_twin_got_target)
-    {
-        (void)snprintf(line, sizeof(line),
-                       s_twin_target_present ? "GOT TARGET" : "TARGET LEFT");
+        (void)snprintf(line, sizeof(line), "Client: GOT TARGET");
     }
     else if (s_twin_have_client)
     {
         pp_short_id_(id, sizeof(id), s_twin_client);
-        (void)snprintf(line, sizeof(line), "On %.14s", id);
+        (void)snprintf(line, sizeof(line), "Client: %.11s", id);
     }
     else
     {
-        (void)snprintf(line, sizeof(line), "No client yet");
+        (void)snprintf(line, sizeof(line), "Client: none yet");
     }
-    poom_arduboy_set_cursor(0, 43);
+    poom_arduboy_set_cursor(0, 35);
     (void)poom_arduboy_print(line);
 
+    /* Pass-through / internet status - the at-a-glance confirmation Ryan asked
+     * for. Outline box = pass-through up (uplink has IP, NAT on); filled box =
+     * a client is actually online through it. */
+    const char *net;
+    if (!s_passthrough)          net = "NET: clone only";
+    else if (s_twin_have_client) net = "NET: ONLINE";
+    else                         net = "NET: pass-thru up";
+    poom_arduboy_set_cursor(0, 46);
+    (void)poom_arduboy_print(net);
+    if (s_passthrough && s_twin_have_client) poom_arduboy_fill_rect(119, 46, 7, 7, WHITE);
+    else if (s_passthrough)                  poom_arduboy_draw_rect(119, 46, 7, 7, WHITE);
+
+    (void)snprintf(line, sizeof(line), "A:UP <>Pg:%s B:X",
+                   s_twin_custom_page ? "ON" : "OFF");
     poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:UPLINK  B:EXIT"));
+    (void)poom_arduboy_print(line);
     poom_arduboy_display();
 }
 
@@ -1301,11 +1331,19 @@ static void pp_task_(void *arg)
              * client's uplink isn't jammed); LEFT -> Evil resumes to pull it
              * back. Re-sent every heartbeat so a single lost packet can't strand
              * Evil in the wrong state. */
-            if (!still_pairing && s_role == PP_ROLE_TWIN && s_twin_got_target)
+            if (!still_pairing && s_role == PP_ROLE_TWIN && s_twin_target_acquired)
             {
-                pp_send_(s_twin_target_present ? PP_MSG_TARGET_CAUGHT
-                                               : PP_MSG_TARGET_LEFT,
+                pp_send_(s_twin_have_client ? PP_MSG_TARGET_CAUGHT
+                                            : PP_MSG_TARGET_LEFT,
                          s_op_channel, NULL, NULL);
+            }
+
+            /* Twin: re-assert the custom portal once a second. Karma calls
+             * apply_saved_portal() every time it (re)clones an SSID, which would
+             * otherwise revert the page, so keep setting it while Custom is on. */
+            if (s_role == PP_ROLE_TWIN && s_twin_custom_page)
+            {
+                poom_wifi_captive_set_portal_file(PP_PORTAL_PATH);
             }
         }
 
@@ -1501,6 +1539,13 @@ static void pp_button_cb_(const poom_sbus_msg_t *msg, void *user)
                 pp_uplink_load_();
                 s_screen = PP_SCREEN_TWIN_UPLINK;
             }
+            else if (b.button == BTN_LEFT || b.button == BTN_RIGHT)
+            {
+                /* toggle the custom captive page on/off */
+                s_twin_custom_page = !s_twin_custom_page;
+                if (s_twin_custom_page) poom_wifi_captive_set_portal_file(PP_PORTAL_PATH);
+                else                    poom_wifi_captive_apply_saved_portal();
+            }
             else if (b.button == BTN_B)
             {
                 pp_twin_stop_();
@@ -1684,6 +1729,7 @@ void menu_poom_party_init(void)
     s_renudge_req = false; s_evil_target_caught = false; s_evil_resume_req = false;
     s_twin_ssid[0] = '\0'; s_twin_target_acquired = false;
     s_twin_have_client = false; s_passthrough = false; s_passthrough_tried = false;
+    s_twin_custom_page = false;
     s_twin_from_evil_valid = false; s_twin_got_target = false; s_twin_target_present = false;
     memset(s_twin_from_evil, 0, sizeof(s_twin_from_evil));
     s_uplink_count = 0U; s_uplink_sel = 0U; s_uplink_scroll = 0U;

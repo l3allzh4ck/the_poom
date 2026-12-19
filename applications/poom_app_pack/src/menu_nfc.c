@@ -3335,7 +3335,7 @@ static void menu_nfc_draw_cham_scan_result_(void)
         poom_arduboy_set_cursor(4, 33);
         (void)poom_arduboy_print(F("Read not supported"));
         poom_arduboy_set_cursor(4, 43);
-        (void)poom_arduboy_print(F("here yet"));
+        (void)poom_arduboy_print(F("for this card"));
         poom_arduboy_set_cursor(0, 56);
         (void)poom_arduboy_print(F("B:BACK"));
         poom_arduboy_display();
