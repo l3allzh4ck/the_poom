@@ -206,7 +206,7 @@ static const char* menu_nfc_main_option_label_(menu_nfc_opt_t option)
         case MENU_NFC_OPT_EMULATE: return "EMULATE";
         case MENU_NFC_OPT_RESTORE: return "RESTORE MFC";
         case MENU_NFC_OPT_STORAGE: return "STORAGE";
-        case MENU_NFC_OPT_CHAMELEON: return "CHAMELEON";
+        case MENU_NFC_OPT_CHAMELEON: return "CHAMELEON CONSOLE";
         default: return "";
     }
 }
@@ -3057,7 +3057,7 @@ static void menu_nfc_draw_cham_menu_(void)
     const uint8_t sel = (s_cham_menu_sel < CHAM_MENU_COUNT) ? s_cham_menu_sel : 0U;
     uint8_t first = 0U;
 
-    menu_nfc_draw_menu_frame_("CHAMELEON");
+    menu_nfc_draw_menu_frame_("CHAMELEON CONSOLE");
     /* Window of three rows so the last line never dips into the A/B bar. */
     first = menu_nfc_cham_window_top_(sel, CHAM_MENU_COUNT, &s_cham_menu_top);
     for(uint8_t r = 0U; r < 3U; r++)

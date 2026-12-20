@@ -1379,7 +1379,7 @@ static const poom_menu_item_t s_apps_zen[] = {
 //    {"TONE", action_tone_},
     {"CONTROL", action_control_music_},
     {"NFC", action_nfc_},
-    {"CHAMELEON", action_chameleon_},
+    {"CHAMELEON CONSOLE", action_chameleon_},
     {"PICOPASS", action_picopass_},
     {"IR UNIV", action_ir_universal_},
     {"IR DISCOVERY", action_ir_identify_},
