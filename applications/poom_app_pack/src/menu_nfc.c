@@ -374,10 +374,16 @@ typedef struct
 
 /* Chameleon slot last used, 0-7 (shown as 1-8); kept while the POOM is on. */
 static uint8_t s_cham_slot = CHAMELEON_LINK_SLOT_COUNT - 1U;
+/* Top visible row of the READ SLOT / SLOTS lists; persists between draws so
+ * scrolling up and down tracks the selection instead of pinning it at the
+ * bottom row. Shared because only one of those lists is on screen at a time. */
+static uint8_t s_cham_slot_top = 0U;
 /* True once the Chameleon link may be up, so the UI task can close it. */
 static bool s_cham_link_used = false;
 /* CHAMELEON app submenu: 0 = read a slot, 1 = remote scan. */
 static uint8_t s_cham_menu_sel = 0U;
+/* Top visible row of the CHAMELEON menu; persists between draws (see above). */
+static uint8_t s_cham_menu_top = 0U;
 static chameleon_slot_info_t s_cham_slots[CHAMELEON_LINK_SLOT_COUNT];
 /* True when CHAMELEON was opened as its own top-level app (B exits the app). */
 static bool s_cham_top_level = false;
@@ -3015,6 +3021,37 @@ static void cham_order_save_(void)
     cham_order_backup_to_sd_();
 }
 
+/*
+ * Three-row scroll window shared by the CHAMELEON menu and the slot lists.
+ * Moving the highlight inside the visible rows does not scroll; the window
+ * slides by one only when the highlight would otherwise leave it. *top is kept
+ * between draws, so scrolling up tracks the selection row for row instead of
+ * holding it at the bottom while the list slides underneath. Returns the index
+ * of the first visible row. Also covers the top/bottom wrap: a selection that
+ * jumps to the far end sits more than a window away, so the window follows it.
+ */
+static uint8_t menu_nfc_cham_window_top_(uint8_t sel, uint8_t count, uint8_t *top)
+{
+    uint8_t t = *top;
+    const uint8_t last = (count > (uint8_t)VISIBLE_ROWS)
+                             ? (uint8_t)(count - (uint8_t)VISIBLE_ROWS)
+                             : 0U;
+    if(sel < t)
+    {
+        t = sel;
+    }
+    else if(sel >= (uint8_t)(t + (uint8_t)VISIBLE_ROWS))
+    {
+        t = (uint8_t)(sel - (uint8_t)VISIBLE_ROWS + 1U);
+    }
+    if(t > last)
+    {
+        t = last;
+    }
+    *top = t;
+    return t;
+}
+
 static void menu_nfc_draw_cham_menu_(void)
 {
     const uint8_t sel = (s_cham_menu_sel < CHAM_MENU_COUNT) ? s_cham_menu_sel : 0U;
@@ -3022,14 +3059,7 @@ static void menu_nfc_draw_cham_menu_(void)
 
     menu_nfc_draw_menu_frame_("CHAMELEON");
     /* Window of three rows so the last line never dips into the A/B bar. */
-    if(sel >= 3U)
-    {
-        first = (uint8_t)(sel - 2U);
-    }
-    if(first > (CHAM_MENU_COUNT - 3U))
-    {
-        first = (uint8_t)(CHAM_MENU_COUNT - 3U);
-    }
+    first = menu_nfc_cham_window_top_(sel, CHAM_MENU_COUNT, &s_cham_menu_top);
     for(uint8_t r = 0U; r < 3U; r++)
     {
         const uint8_t i = (uint8_t)(first + r);
@@ -3072,14 +3102,8 @@ static void menu_nfc_draw_cham_manage_(void)
     uint8_t first = 0U;
 
     menu_nfc_draw_menu_frame_("SLOTS");
-    if(s_cham_slot >= 3U)
-    {
-        first = (uint8_t)(s_cham_slot - 2U);
-    }
-    if(first > (CHAMELEON_LINK_SLOT_COUNT - 3U))
-    {
-        first = (uint8_t)(CHAMELEON_LINK_SLOT_COUNT - 3U);
-    }
+    first = menu_nfc_cham_window_top_(s_cham_slot, CHAMELEON_LINK_SLOT_COUNT,
+                                      &s_cham_slot_top);
     for(uint8_t r = 0U; r < 3U; r++)
     {
         const uint8_t i = (uint8_t)(first + r);
@@ -3201,14 +3225,8 @@ static void menu_nfc_draw_cham_slot_(void)
 
     menu_nfc_draw_menu_frame_("READ SLOT");
     /* Three rows only, so the last line never dips into the A/B bar. */
-    if(s_cham_slot >= 3U)
-    {
-        first = (uint8_t)(s_cham_slot - 2U);
-    }
-    if(first > (CHAMELEON_LINK_SLOT_COUNT - 3U))
-    {
-        first = (uint8_t)(CHAMELEON_LINK_SLOT_COUNT - 3U);
-    }
+    first = menu_nfc_cham_window_top_(s_cham_slot, CHAMELEON_LINK_SLOT_COUNT,
+                                      &s_cham_slot_top);
     for(uint8_t r = 0U; r < 3U; r++)
     {
         const uint8_t i = (uint8_t)(first + r);
