@@ -11,6 +11,7 @@ esp_err_t wd_wifi_unregister_cb(void);
 bool wd_wifi_sta_has_ip(void);
 bool wd_wifi_owned(void);
 
-/* Menu-entry handoff only: release a stock-manager-owned, inactive NULL-mode
- * driver left by passive stock apps. Active/unmanaged owners are refused. */
+/* Menu-entry handoff only: release a stock-manager-owned NULL- or STA-mode
+ * driver left by stock apps (a stock STA link is dropped). AP, promiscuous
+ * and unmanaged owners are refused. */
 esp_err_t wd_wifi_release_idle_stock(void);
