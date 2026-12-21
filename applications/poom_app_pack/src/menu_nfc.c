@@ -1936,7 +1936,19 @@ static void menu_nfc_draw_main_(void)
 {
     menu_nfc_draw_frame_("NFC");
 
-    const int first = ((int)s_opt >= 4) ? 1 : 0;
+    /* Four rows fit on screen. Slide the window so the selected item is always
+     * drawn: keep it on the last visible row once it scrolls past the fourth,
+     * and clamp so the final items (e.g. CHAMELEON CONSOLE) are reachable. */
+    int first = ((int)s_opt >= 4) ? ((int)s_opt - 3) : 0;
+    const int max_first = (int)MENU_NFC_OPT_COUNT - 4;
+    if (first > max_first)
+    {
+        first = max_first;
+    }
+    if (first < 0)
+    {
+        first = 0;
+    }
     for (int visible = 0; visible < 4; visible++)
     {
         const int row = first + visible;
