@@ -630,8 +630,10 @@ static uint32_t hold_duration(uint8_t button) {
     if(wd_ui_is_live_page(ui->screen)&&button==BUTTON_B&&ui->session.active&&!ui->stopping) return WD_HOLD_STOP_MS;
     if(ui->screen==WD_SCREEN_DELETE_SETUP&&button==BUTTON_A) return WD_HOLD_DELETE_MS;
     if(ui->screen==WD_SCREEN_BULK_HOLD&&button==BUTTON_A) return WD_HOLD_BULK_MS;
+    if(ui->screen==WD_SCREEN_KEYBOARD&&(button==BUTTON_A||button==BUTTON_B)) return WD_HOLD_KEYBOARD_MS;
     return 0;
 }
+static void keyboard_key(uint8_t key);
 static void hold_fired(uint64_t now) {
     ui->suppress_click[ui->hold.button]=true;
     if(ui->screen==WD_SCREEN_LIVE&&ui->hold.button==BUTTON_A) pause_toggle(now);
@@ -641,6 +643,10 @@ static void hold_fired(uint64_t now) {
         strcpy(ui->message,remove(WD_SETUP_FILE)==0?"SETUP FILE DELETED":"DELETE FAILED");
         ui->setup_present=false; ui->api_row=0; ui->screen=WD_SCREEN_API;
     } else if(ui->screen==WD_SCREEN_BULK_HOLD) launch(WD_JOB_ALL);
+    else if(ui->screen==WD_SCREEN_KEYBOARD) {
+        /* Keyboard shortcuts: hold B goes back, hold A is OK. */
+        if(ui->hold.button==BUTTON_B) keyboard_cancel(); else keyboard_key(POOM_UI_KEYBOARD_KEY_OK);
+    }
 }
 /* The 100 kHz OLED writes hardware pages sequentially. Hide the transfer only
  * on page transitions, showing the complete prepared frame when it finishes.
@@ -985,22 +991,26 @@ static void back_key(void) {
         default: ui->screen=ui->session.active?WD_SCREEN_LIVE:WD_SCREEN_MAIN; ui->raw=false; ui->message[0]=0; return;
     }
 }
+/* One on-screen keyboard key: a BUTTON_* (same values as the keyboard's
+ * BTN_*), or POOM_UI_KEYBOARD_KEY_DELETE / POOM_UI_KEYBOARD_KEY_OK. */
+static void keyboard_key(uint8_t key) {
+    if(poom_ui_keyboard_handle_button(&ui->keyboard,key)==POOM_UI_KEYBOARD_ACTION_ACCEPT) {
+        if(wifi_keyboard_accept()) return;
+        if(!ui->edit[0]) strcpy(ui->message,"UNCHANGED");
+        else if(ui->edit_field==8&&strchr(ui->edit,':')) strcpy(ui->message,"API NAME: NO COLON");
+        else if(ui->edit_field==8) { snprintf(ui->credentials.api_name,sizeof(ui->credentials.api_name),"%.64s",ui->edit); api_saved("API name saved"); }
+        else if(ui->edit_field==9) { snprintf(ui->credentials.api_token,sizeof(ui->credentials.api_token),"%.128s",ui->edit); api_saved("API token saved"); }
+        memset(ui->edit,0,sizeof(ui->edit)); ui->screen=ui->edit_return_screen;
+    }
+}
 static void key_press(uint8_t key,poom_gps_fix_t f,uint64_t now) {
     if(ui->screen==WD_SCREEN_WORKING||ui->screen==WD_SCREEN_PROGRESS) { if(key==BUTTON_B) atomic_store(&ui->job.cancel,true); return; }
     if(ui->screen==WD_SCREEN_FILE_RESULT||ui->screen==WD_SCREEN_ARCHIVE_RESULT) { file_result_key(key); return; }
     if(ui->screen==WD_SCREEN_WIFI_SAVE) { profile_save_key(key); return; }
     if(ui->screen==WD_SCREEN_IMPORT) { import_setup_key(key); return; }
     if(ui->screen==WD_SCREEN_KEYBOARD) {
-        if(key==BUTTON_B) { keyboard_cancel(); return; }
-        uint8_t logical=key==BUTTON_A?0:key==BUTTON_LEFT?2:key==BUTTON_RIGHT?3:key==BUTTON_UP?4:5;
-        if(poom_ui_keyboard_handle_button(&ui->keyboard,logical)==POOM_UI_KEYBOARD_ACTION_ACCEPT) {
-            if(wifi_keyboard_accept()) return;
-            if(!ui->edit[0]) strcpy(ui->message,"UNCHANGED");
-            else if(ui->edit_field==8&&strchr(ui->edit,':')) strcpy(ui->message,"API NAME: NO COLON");
-            else if(ui->edit_field==8) { snprintf(ui->credentials.api_name,sizeof(ui->credentials.api_name),"%.64s",ui->edit); api_saved("API name saved"); }
-            else if(ui->edit_field==9) { snprintf(ui->credentials.api_token,sizeof(ui->credentials.api_token),"%.128s",ui->edit); api_saved("API token saved"); }
-            memset(ui->edit,0,sizeof(ui->edit)); ui->screen=ui->edit_return_screen;
-        }
+        /* Tap B deletes the character before the cursor (hold B/A: hold_fired). */
+        keyboard_key(key==BUTTON_B?POOM_UI_KEYBOARD_KEY_DELETE:key);
         return;
     }
     if(ui->screen==WD_SCREEN_SAVE_CHANGES) {

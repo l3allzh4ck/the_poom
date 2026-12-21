@@ -435,16 +435,7 @@ static bool folder_name_entry(char* name, const char* label)
 {
     poom_ui_keyboard_t keyboard;
     poom_ui_keyboard_init(&keyboard, name, REMOTE_ORDER_NAME_SIZE, label);
-    xQueueReset(s_keys);
-    while(true)
-    {
-        poom_ui_keyboard_draw(&keyboard);
-        const uint8_t key = next_press();
-        if(key == BUTTON_B) return false;
-        if(poom_ui_keyboard_handle_button(&keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT &&
-           remote_order_clean_name(name))
-            return true;
-    }
+    return keyboard_entry(&keyboard, remote_order_clean_name, name);
 }
 
 /** Ask for a new folder name. @return the new folder or -1. */

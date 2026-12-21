@@ -14,6 +14,7 @@
 #define WD_HOLD_STOP_MS 3000U
 #define WD_HOLD_DELETE_MS 3000U
 #define WD_HOLD_BULK_MS 3000U
+#define WD_HOLD_KEYBOARD_MS 1500U /* on-screen keyboard: hold A = OK, hold B = back */
 /* Below this, a press is a normal tap: don't flash hold feedback. */
 #define WD_HOLD_FEEDBACK_MS 150U
 
