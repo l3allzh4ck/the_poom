@@ -89,8 +89,19 @@ esp_err_t wd_ui_profile_save(const wd_credentials_t *credentials) {
     if(expected>POOM_WIFI_PROFILE_MAX) return ESP_ERR_INVALID_STATE;
     wd_ui_profiles_t profiles={0};
     if(!wd_ui_profiles_open(&profiles)) return ESP_ERR_NO_MEM;
-    if(profiles.count!=expected) status=ESP_ERR_INVALID_STATE;
-    else status=poom_wifi_profile_store_add_or_update(profiles.items,&profiles.count,POOM_WIFI_PROFILE_MAX,credentials->ssid,credentials->password);
+    /* "wifi_prof_n" counts only the profiles kept in internal memory; the ones
+     * saved to the SD card are merged in by the load and are not in that count. */
+    uint16_t internal_count=0;
+    for(uint16_t i=0;i<profiles.count;i++) {
+        if(profiles.items[i].location!=(uint8_t)POOM_WIFI_PROFILE_LOC_SD) internal_count++;
+    }
+    if(internal_count!=expected) status=ESP_ERR_INVALID_STATE;
+    else {
+        /* Keep a known network where it is already stored; a new one goes to
+         * internal memory, the same default the save-location dialog offers. */
+        const uint8_t location=poom_wifi_profile_store_location_of(profiles.items,profiles.count,credentials->ssid);
+        status=poom_wifi_profile_store_add_or_update(profiles.items,&profiles.count,POOM_WIFI_PROFILE_MAX,credentials->ssid,credentials->password,location);
+    }
     wd_ui_profiles_close(&profiles); return status;
 }
 #define WD_UI_NETWORK_MAX 20U
