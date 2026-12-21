@@ -16,13 +16,15 @@ stream transaction helper for the GPS receiver.
   the app is open. Completed radio/file workers are suspended and joined by
   their owner before their state is reused or released.
 - Wi-Fi uses a Wardrive-private adapter, handler instances and callback slot.
-  On menu entry it asks the stock manager to release its own idle NULL-mode
-  driver, provided promiscuous capture is off and Bluetooth is idle. Unknown
-  owners and active STA/AP connections or captures are refused. The manager
+  On menu entry it asks the stock manager to release its own NULL- or STA-mode
+  driver, provided promiscuous capture is off and Bluetooth is idle. Settings >
+  WIFI PROFILES leaves the stock driver in STA mode when it exits, so a stock
+  station link is dropped here; otherwise every Wardrive scan and upload failed
+  until a reboot. Unknown owners, AP/APSTA modes and captures are refused. The manager
   performs teardown so its bookkeeping stays consistent; Wardrive waits 200 ms
   for deferred task cleanup. Private operation then refuses an already-initialised
   driver or active Bluetooth controller;
-  it does not disconnect somebody else's connection to obtain ownership.
+  beyond that entry handoff it does not disconnect another connection to obtain ownership.
 - Private Wi-Fi initialisation uses RAM configuration storage. Its scan/transfer
   buffers apply only to that driver instance. Cleanup stops scans, clears the
   driver's AP list, disconnects, stops and deinitialises the owned driver,

@@ -106,9 +106,11 @@ esp_err_t wd_wifi_release_idle_stock(void)
     esp_err_t err=esp_wifi_get_mode(&mode);
     if(err==ESP_ERR_WIFI_NOT_INIT) return ESP_OK;
     if(err!=ESP_OK) return err;
-    /* NULL has no station/AP interface. Promiscuous capture must also be off;
-     * otherwise this may still belong to an active sniffer. */
-    if(mode!=WIFI_MODE_NULL || esp_bt_controller_get_status()!=ESP_BT_CONTROLLER_STATUS_IDLE)
+    /* NULL or STA only: Settings > WIFI PROFILES leaves the stock driver in STA
+     * mode after it exits, and refusing that broke every Wardrive scan and
+     * upload until a reboot. An AP (someone may be joined to the POOM) and
+     * promiscuous capture (an active sniffer) are still refused. */
+    if((mode!=WIFI_MODE_NULL && mode!=WIFI_MODE_STA) || esp_bt_controller_get_status()!=ESP_BT_CONTROLLER_STATUS_IDLE)
         return ESP_ERR_INVALID_STATE;
     bool promiscuous;
     err=esp_wifi_get_promiscuous(&promiscuous);
