@@ -1334,6 +1334,15 @@ static bool menu_nfc_amiibo_ctx_acquire_(void)
     }
     s_amiibo = (menu_nfc_amiibo_ctx_t*)heap_caps_calloc(
         1U, sizeof(*s_amiibo), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(s_amiibo == NULL)
+    {
+        /* PSRAM can be momentarily exhausted - e.g. the BLE stack still holds
+         * its buffers just after the Chameleon link was up (SPIRAM_USE_MALLOC
+         * draws them from PSRAM). The context is small, so fall back to internal
+         * RAM, the same pattern the Chameleon link uses for its buffers.
+         * menu_nfc_amiibo_ctx_release_() frees either heap. */
+        s_amiibo = (menu_nfc_amiibo_ctx_t*)calloc(1U, sizeof(*s_amiibo));
+    }
     return s_amiibo != NULL;
 }
 
@@ -7805,9 +7814,10 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                     /* SEND A TAG: reuse the existing Amiibo picker; the chosen
                      * file is sent to a Chameleon slot instead of emulated.
                      * Shut the BLE link (and its heavy stack buffers) down first
-                     * so the picker's context can allocate; the send reopens the
-                     * link itself. Without this the picker hit "Out of memory"
-                     * whenever DEVICE had already opened the link. */
+                     * to free memory before the picker allocates; the send
+                     * reopens the link itself. The picker's own allocation also
+                     * falls back to internal RAM, so a slow PSRAM reclaim here no
+                     * longer shows "Out of memory". */
                     chameleon_link_close();
                     s_cham_link_used = false;
                     if(menu_nfc_amiibo_ctx_acquire_())
