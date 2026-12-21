@@ -7081,7 +7081,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         return;
     }
 
-    if(s_state == MENU_NFC_STATE_AMIIBO_KEYBOARD)
+    if((s_state == MENU_NFC_STATE_AMIIBO_KEYBOARD) ||
+       (s_state == MENU_NFC_STATE_AMIIBO_SEARCH_KB))
     {
         /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
         const uint8_t key = poom_ui_keyboard_map_event(ev.button, ev.event);
