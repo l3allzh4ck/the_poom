@@ -39,7 +39,7 @@ typedef enum
     L_NONE,
     L_FLASH, // full, fading out over the time
     L_PULSE, // breathes in and out
-    L_BLINK  // two short blinks
+    L_BLINK  // short on/off blinks, 300 ms each
 } LightKind;
 
 typedef struct
@@ -57,8 +57,8 @@ static const struct
     Light light;
 } effects[] = {
     {SFX_WIN, n_win, {L_PULSE, 60, 255, 120, 3000}},
-    {SFX_UNLOCK, n_unlock, {L_FLASH, 0, 255, 60, 700}},
-    {SFX_TITLE, n_title, {L_FLASH, 0, 160, 255, 600}},
+    {SFX_UNLOCK, n_unlock, {L_BLINK, 0, 255, 60, 900}},
+    {SFX_TITLE, n_title, {L_PULSE, 0, 255, 60, 2000}},
     {SFX_ERROR, n_error, {L_FLASH, 255, 0, 0, 350}},
     {SFX_PAW, n_paw, {L_BLINK, 255, 140, 0, 600}},
     {SFX_RUN, n_run, {L_NONE, 0, 0, 0, 0}},
@@ -69,7 +69,11 @@ enum
     EFFECTS = sizeof effects / sizeof effects[0]
 };
 
-static const uint16_t volume_duty[6] = {0, 60, 200, 600, 1600, 4096}; // of 8192
+// The piezo's loudness doesn't follow the PWM duty in a straight line, and
+// above 25% duty its overtone weakens, so a higher setting can sound quieter.
+// These steps stay at or below 25% duty (2048 of 8192) and each one is about
+// 5 dB louder than the last, the same curve as Fox Hunt's volume table.
+static const uint16_t volume_duty[6] = {0, 184, 328, 590, 1065, 2048}; // of 8192
 static const uint8_t bright_level[6] = {0, 6, 16, 40, 90, 180};
 
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;

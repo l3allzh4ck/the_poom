@@ -354,6 +354,20 @@ static void start_win(ClGame* g)
 
 static bool rain_landed(const ClRain* r);
 
+// Back to the terminal after a kit unlock, with a line saying what's new.
+static void rain_finish(ClGame* g)
+{
+    g->screen = SCR_TERM;
+    char line[24];
+    cl_copy(line, sizeof line, "+ ");
+    cl_cat(line, sizeof line, cl_unlock_name(g->play.new_unlock));
+    cl_cat(line, sizeof line, strlen(line) > 10 ? " ready" : " unlocked");
+    push_hist(g, line);
+    g->play.new_unlock = NONE;
+    g->blink_from      = g->now;
+    reset_builder(g, cl_cmd_id(&g->world, &g->play, g->sel));
+}
+
 static void rain_step(ClGame* g)
 {
     ClRain* r = &g->rain;
@@ -418,17 +432,7 @@ static void rain_step(ClGame* g)
             r->bar_from[row] = r->frame;
     }
     if(r->draining && !any && !r->win)
-    {
-        g->screen = SCR_TERM;
-        char line[24];
-        cl_copy(line, sizeof line, "+ ");
-        cl_cat(line, sizeof line, cl_unlock_name(g->play.new_unlock));
-        cl_cat(line, sizeof line, strlen(line) > 10 ? " ready" : " unlocked");
-        push_hist(g, line);
-        g->play.new_unlock = NONE;
-        g->blink_from      = g->now;
-        reset_builder(g, cl_cmd_id(&g->world, &g->play, g->sel));
-    }
+        rain_finish(g);
 }
 
 static bool rain_landed(const ClRain* r)
@@ -616,7 +620,7 @@ enum
     TITLE_Y  = 22,
     TITLE_W  = 8 * 12 - 2,
     TITLE_H  = 14,
-    IN_HOLD  = 30 // frames the title stays after the wipe
+    IN_HOLD  = 40 // frames the title stays after the wipe, two LED breaths
 };
 
 static const char title[] = "CyberLab";
@@ -1192,20 +1196,10 @@ bool cl_game_key(ClGame* g, ClKey key)
             g->screen = g->back_screen;
             return true;
         case SCR_RAIN:
+            // A or B skips the unlock scene and goes straight back to the
+            // terminal. The lights carry on by themselves.
             if(key == CK_A || key == CK_B || key == CK_HOLD_A)
-            {
-                if(!rain_landed(&g->rain))
-                {
-                    // Skip ahead: every letter lands and the bar goes solid.
-                    for(unsigned i = 0; i < g->rain.nland; i++)
-                        g->rain.land[i].landed = true;
-                    if(g->rain.frame < g->rain.invert_at + 6u)
-                        g->rain.frame = (uint16_t)(g->rain.invert_at + 6);
-                    g->rain.done_at = (uint8_t)(g->rain.frame < 250 ? g->rain.frame : 250);
-                }
-                else
-                    g->rain.draining = true;
-            }
+                rain_finish(g);
             return true;
         case SCR_WIN:
             if(!rain_landed(&g->rain) || g->rain.frame < g->rain.done_at)

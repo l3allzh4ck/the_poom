@@ -1,4 +1,4 @@
-# CyberLab v0.7.1: terminal edition
+# CyberLab v0.7.2: terminal edition
 
 A fictional, offline Red Team training game for the POOM. Everything you
 "hack" is made up and lives in memory: no real network, box or radio is
@@ -43,7 +43,8 @@ saved on the POOM and kept between games.
 ## Sound and lights
 
 Short buzzer tunes and LED effects play on key presses, running a command,
-unlocking a kit, the paw hint, an error and a win. Settings turns each off
+unlocking a kit, the paw hint, an error and a win, and the LEDs pulse green
+on the title screen. Each volume step is louder than the one below it. Settings turns each off
 or sets its level.
 
 ## Playing
@@ -77,8 +78,8 @@ Noob, 6 on Beginner, 10 on Intermediate, and never on Advanced or
 F Society.
 
 Reading a `.kit` file unlocks a new command, with the falling-character
-rain. Its lines land out of the rain and settle onto white bars; A or B
-continues. Commands from easier levels are ready from the start. Each level's
+rain. Its lines land out of the rain and settle onto white bars, and the
+LEDs blink green three times. A or B skips straight back to the terminal. Commands from easier levels are ready from the start. Each level's
 own commands come from kits you find along the way.
 
 You win by finding the target file and decoding or reading it: its
@@ -153,7 +154,7 @@ The OLED runs at 400 kHz in CyberLab for smoother drawing. Hold Down while
 it starts to keep the normal 100 kHz.
 
 The version is set in `standalone/CMakeLists.txt` (`PROJECT_VER`). Name each
-built file after it, like `cyberlab-v0.7.1.bin`.
+built file after it, like `cyberlab-v0.7.2.bin`.
 
 Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
 GAME SLOT → LOAD NEW BIN**. Leave from the main menu with B, then A, or run `exit`. The POOM restarts
