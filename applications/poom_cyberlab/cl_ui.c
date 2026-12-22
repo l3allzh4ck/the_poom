@@ -27,7 +27,7 @@ enum
     ROLL        = 4 // frames a value takes to roll into place
 };
 
-// Only General Skills has cases so far; the rest show greyed out.
+// Only General Skills has cases so far; the rest show a padlock.
 static bool cat_locked(unsigned c)
 {
     return c != 0;
@@ -1160,7 +1160,9 @@ static void menu_value(uint8_t* fb, int y, const char* word, bool locked, unsign
 {
     // Clipped to the value's own row, so a rolling word slides out of sight
     // rather than over the label.
-    gfx_text_fx(fb, MENU_VX, y + dy, word, level, locked, 0, CL_W, y - 1, y + 8, true);
+    // Locked names stay solid: a dimming pattern breaks up the thin letters
+    // on the real screen, so the padlock alone says they aren't ready.
+    gfx_text_fx(fb, MENU_VX, y + dy, word, level, false, 0, CL_W, y - 1, y + 8, true);
     if(locked)
         padlock(fb, MENU_VX + (int)strlen(word) * 6 + 3, y + dy, level, y - 1, y + 8);
 }
@@ -1231,7 +1233,7 @@ static void draw_custom(ClGame* g)
         char row[24];
         cl_copy(row, sizeof row, g->cust_mask >> i & 1u ? "[x] " : "[ ] ");
         cl_cat(row, sizeof row, categories[i]);
-        gfx_text_fx(fb, 6, y, row, 16, cat_locked(i), 0, CL_W, 0, CL_H, true);
+        gfx_text(fb, 6, y, row);
         if(cat_locked(i))
             padlock(fb, CL_W - 6, y, 16, 0, CL_H);
     }

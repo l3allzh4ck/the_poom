@@ -31,7 +31,7 @@ Category:
 - **B** asks "Leave? A: Yes  B: No".
 
 Category rolls through Mixed, General Skills, the categories that aren't
-built yet (greyed, with a padlock), and Custom. Custom opens a checklist
+built yet (with a padlock), and Custom. Custom opens a checklist
 with [x]/[ ] beside each category: A ticks or unticks the highlighted one,
 A on Start begins, B goes back.
 
@@ -78,7 +78,7 @@ bars beside it, and the rain drains away.
 
 The menu's Category field lists the picoCTF-style categories. Only
 **General Skills** is built so far, so Mixed and Custom play General
-Skills cases for now. The others show greyed out with a padlock.
+Skills cases for now. The others show with a padlock.
 
 | Level | New commands (from kits) | Boxes | Contact |
 | --- | --- | --- | --- |
