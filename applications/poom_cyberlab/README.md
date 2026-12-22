@@ -1,4 +1,4 @@
-# CyberLab: terminal edition
+# CyberLab v0.7.1: terminal edition
 
 A fictional, offline Red Team training game for the POOM. Everything you
 "hack" is made up and lives in memory: no real network, box or radio is
@@ -151,6 +151,9 @@ idf.py -B build/slot -D IDF_TARGET=esp32c5 build
 
 The OLED runs at 400 kHz in CyberLab for smoother drawing. Hold Down while
 it starts to keep the normal 100 kHz.
+
+The version is set in `standalone/CMakeLists.txt` (`PROJECT_VER`). Name each
+built file after it, like `cyberlab-v0.7.1.bin`.
 
 Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
 GAME SLOT → LOAD NEW BIN**. Leave from the main menu with B, then A, or run `exit`. In the standalone
