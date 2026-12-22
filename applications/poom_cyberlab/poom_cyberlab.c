@@ -177,6 +177,7 @@ static void game(void* arg)
             cl_fx_save(&g->set);
         }
         cl_fx_play(cl_game_take_sfx(g));
+        cl_fx_cursor(cl_game_cursor_lit(g));
         cl_game_draw(g);
         // The screen link is slow (a whole frame takes ~90 ms at 100 kHz),
         // so only the 8-pixel-tall pages that changed are sent.

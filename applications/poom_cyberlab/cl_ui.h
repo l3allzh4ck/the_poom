@@ -64,7 +64,8 @@ enum
     SFX_WIN    = 1u << 3, // Case Complete
     SFX_ERROR  = 1u << 4, // something can't be picked
     SFX_PAW    = 1u << 5, // the paw print flashed
-    SFX_TITLE  = 1u << 6  // the title appeared in the opening
+    SFX_TITLE  = 1u << 6, // the title appeared in the opening
+    SFX_TYPE   = 1u << 7  // a letter typed in the opening
 };
 
 typedef struct
@@ -115,6 +116,7 @@ bool cl_game_key(ClGame* g, ClKey key); // false: leave CyberLab
 void cl_game_tick(ClGame* g, uint32_t ms);
 void cl_game_draw(ClGame* g);           // renders into g->fb
 bool cl_game_busy(const ClGame* g);     // typing or animating
+bool cl_game_cursor_lit(const ClGame* g); // the opening's cursor is showing
 uint16_t cl_game_take_sfx(ClGame* g);   // SFX_* asked for since the last call
 
 // Drawing on a page-layout 1-bit buffer (cl_gfx.c)

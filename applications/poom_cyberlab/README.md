@@ -1,4 +1,4 @@
-# CyberLab v0.7.2: terminal edition
+# CyberLab v0.7.3: terminal edition
 
 A fictional, offline Red Team training game for the POOM. Everything you
 "hack" is made up and lives in memory: no real network, box or radio is
@@ -10,8 +10,9 @@ The game opens on a terminal that types a short boot log, letter by
 letter with a block cursor: "Terminal online", "Authenticating login",
 "...Successful", "1 New Message:", "Follow the white rabbit...". Then
 falling-character rain wipes the words away and uncovers a large CyberLab
-title in their place, and the menu appears. Any button skips straight to
-the menu.
+title in their place, and the menu appears. Each letter of the boot log
+makes a soft click, and one LED blinks along with the cursor. Any button
+skips straight to the menu.
 
 ## Main menu
 
@@ -154,7 +155,7 @@ The OLED runs at 400 kHz in CyberLab for smoother drawing. Hold Down while
 it starts to keep the normal 100 kHz.
 
 The version is set in `standalone/CMakeLists.txt` (`PROJECT_VER`). Name each
-built file after it, like `cyberlab-v0.7.2.bin`.
+built file after it, like `cyberlab-v0.7.3.bin`.
 
 Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
 GAME SLOT → LOAD NEW BIN**. Leave from the main menu with B, then A, or run `exit`. The POOM restarts

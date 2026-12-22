@@ -25,6 +25,9 @@ typedef struct
 } Note;
 
 static const Note n_key[]    = {{2200, 8}, {0, 0}};
+// A low, very short pulse sounds like a dull click, like an old terminal
+// printing text, rather than a beep.
+static const Note n_type[]   = {{160, 4}, {0, 0}};
 static const Note n_run[]    = {{1400, 16}, {1900, 22}, {0, 0}};
 static const Note n_paw[]    = {{2637, 30}, {0, 30}, {2637, 30}, {0, 0}};
 static const Note n_error[]  = {{220, 90}, {175, 140}, {0, 0}};
@@ -63,6 +66,7 @@ static const struct
     {SFX_PAW, n_paw, {L_BLINK, 255, 140, 0, 600}},
     {SFX_RUN, n_run, {L_NONE, 0, 0, 0, 0}},
     {SFX_KEY, n_key, {L_NONE, 0, 0, 0, 0}},
+    {SFX_TYPE, n_type, {L_NONE, 0, 0, 0, 0}},
 };
 enum
 {
@@ -80,6 +84,7 @@ static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static ClSettings set;
 static uint16_t asked;           // SFX_* waiting for the task
 static volatile bool quit, done; // stop request and the task's answer
+static volatile bool cursor_lit; // the opening's cursor is showing
 static bool buzzer_ok, leds_ok;
 static ws2812_strip_t strip;
 
@@ -195,10 +200,21 @@ static void fx_task(void* arg)
                 light = -1;
             if(leds_ok)
                 ws2812_set_brightness(&strip, bright_level[s.bright > 5 ? 5 : s.bright]);
+            // With no effect playing, the first LED follows the opening's
+            // blinking cursor.
+            bool cur = !(l && level) && cursor_lit && s.lights;
+            if(cur)
+                level = 1000;
             if(level != last_level)
             {
                 last_level = level;
-                if(l && level)
+                if(cur && leds_ok)
+                {
+                    ws2812_fill(&strip, 0, 0, 0, 0);
+                    ws2812_set_pixel(&strip, 0, 0, 255, 60, 0);
+                    (void)ws2812_show(&strip);
+                }
+                else if(l && level)
                     leds((uint8_t)(l->r * level / 256u), (uint8_t)(l->g * level / 256u),
                          (uint8_t)(l->b * level / 256u));
                 else
@@ -259,8 +275,14 @@ void cl_fx_play(uint16_t sfx)
     portEXIT_CRITICAL(&lock);
 }
 
+void cl_fx_cursor(bool lit)
+{
+    cursor_lit = lit;
+}
+
 void cl_fx_stop(void)
 {
+    cursor_lit = false;
     quit = true;
     for(int i = 0; i < 50 && !done; i++)
         vTaskDelay(pdMS_TO_TICKS(10) + 1);

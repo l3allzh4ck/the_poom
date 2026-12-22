@@ -705,6 +705,17 @@ static void boot_view(unsigned f, BootView* v)
     v->cursor = false;
 }
 
+// How many letters of the boot log are on screen at frame f.
+static unsigned boot_typed(unsigned f)
+{
+    BootView v;
+    boot_view(f, &v);
+    unsigned n = 0;
+    for(unsigned r = 0; r < IN_ROWS; r++)
+        n += (unsigned)strlen(v.row[r]);
+    return n;
+}
+
 static void finish_intro(ClGame* g)
 {
     g->screen     = SCR_MENU;
@@ -715,8 +726,12 @@ static void finish_intro(ClGame* g)
 static void intro_step(ClGame* g)
 {
     unsigned len = boot_length();
+    unsigned was = g->intro;
     if(g->intro < 2000)
         g->intro++;
+    // A soft click for each letter of the boot log.
+    if(g->intro <= len && boot_typed(g->intro) > boot_typed(was))
+        g->sfx |= SFX_TYPE;
     if(g->intro == len)
     {
         // The rain starts with the log still on screen.
@@ -872,6 +887,15 @@ void cl_game_init(ClGame* g, uint32_t seed)
     g->screen    = SCR_INTRO;
     g->cust_mask = 1; // General Skills ticked
     g->set       = (ClSettings){true, true, 3, 3};
+}
+
+bool cl_game_cursor_lit(const ClGame* g)
+{
+    if(g->screen != SCR_INTRO || g->intro > boot_length())
+        return false;
+    BootView v;
+    boot_view(g->intro, &v);
+    return v.cursor;
 }
 
 bool cl_game_busy(const ClGame* g)
