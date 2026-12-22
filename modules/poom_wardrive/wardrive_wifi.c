@@ -7,6 +7,7 @@
 #include "esp_netif.h"
 #include "esp_wifi_default.h"
 #include "esp_bt.h"
+#include "lwip/ip_addr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdatomic.h>
