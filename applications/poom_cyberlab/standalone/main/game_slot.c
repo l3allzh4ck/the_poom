@@ -21,30 +21,14 @@ static void game_finished(const poom_sbus_msg_t* msg, void* user)
     xTaskNotifyGive((TaskHandle_t)user);
 }
 
-static void reopen(const poom_sbus_msg_t* msg, void* user)
-{
-    button_event_msg_t ev;
-    if(!msg || msg->len < sizeof ev)
-        return;
-    memcpy(&ev, msg->data, sizeof ev);
-    if(ev.button == BUTTON_A && ev.event == BUTTON_SINGLE_CLICK)
-        xTaskNotifyGive((TaskHandle_t)user);
-}
-
-// The launcher lives in ota_0. Only the integrated build can resume it
-// in-process. The one-shot bootloader already selected it for next power-on.
-static void closed_screen(void)
+// Leaving goes back to POOM. The POOM bootloader already armed the main
+// firmware (ota_0) for this boot, so a restart lands there.
+static void leave_to_poom(void)
 {
     poom_arduboy_clear();
-    poom_arduboy_set_cursor(0, 0);
-    poom_arduboy_print("CYBERLAB CLOSED");
-    poom_arduboy_set_cursor(0, 20);
-    poom_arduboy_print("Power off and on");
-    poom_arduboy_set_cursor(0, 30);
-    poom_arduboy_print("to return to POOM.");
-    poom_arduboy_set_cursor(0, 52);
-    poom_arduboy_print("A:Reopen CyberLab");
     poom_arduboy_display();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
 }
 
 void app_main(void)
@@ -67,18 +51,8 @@ void app_main(void)
                                   xTaskGetCurrentTaskHandle()) &&
            poom_cyberlab_start())
         {
-            TaskHandle_t self = xTaskGetCurrentTaskHandle();
-            for(;;)
-            {
-                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-                closed_screen();
-                if(!poom_sbus_subscribe_cb("input/button", reopen, self))
-                    return;
-                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-                poom_sbus_unsubscribe_cb("input/button", reopen, self);
-                if(!poom_cyberlab_start())
-                    return;
-            }
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            leave_to_poom();
         }
     }
     ESP_LOGE("CyberLab", "Game startup failed");

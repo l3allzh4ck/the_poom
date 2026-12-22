@@ -156,6 +156,5 @@ The version is set in `standalone/CMakeLists.txt` (`PROJECT_VER`). Name each
 built file after it, like `cyberlab-v0.7.1.bin`.
 
 Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
-GAME SLOT → LOAD NEW BIN**. Leave from the main menu with B, then A, or run `exit`. In the standalone
-Game Slot, exit shows a closed screen: press A to reopen CyberLab or power
-off and on to boot POOM.
+GAME SLOT → LOAD NEW BIN**. Leave from the main menu with B, then A, or run `exit`. The POOM restarts
+into its normal menu, the same way the other Game Slot games leave.
