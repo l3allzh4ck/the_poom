@@ -23,8 +23,8 @@ Category:
    Mixed
 ```
 
-- **Left/Right** moves between Difficulty and Category. The chosen value
-  has a wide, shallow chevron above and below it that fades in and out.
+- **Left/Right** moves between Difficulty and Category. A small blinking
+  ^/v marker sits beside the value you're changing.
 - **Up/Down** rolls the value like a slot-machine reel: the old word
   slides out and thins away while the next one slides in.
 - **A** on Difficulty moves to Category. **A** on Category starts a case.
@@ -48,6 +48,12 @@ sometimes nudges you. You build commands with the buttons, no typing:
 - **Hold A** shows help for the command: what it does and its format.
 - **B** clears the highlighted part, then steps left. On the first part
   it asks whether to leave the case.
+- **Hold B and press Up/Down** to scroll back through the terminal. Any
+  arrow on its own jumps back to the bottom.
+
+Arrows act the moment they're pressed. A acts when it's released (so a
+hold can open help instead), and B acts on release unless it was held to
+scroll. Quick taps queue up rather than getting lost.
 
 Files and folders only become choices after `ls` has shown them, and
 hidden ones need `ls -a`. Paths you've been told about become `cd`
@@ -58,13 +64,15 @@ file or folder you need, when it's on the reel: after 3 commands on Cyber
 Noob, 6 on Beginner, 10 on Intermediate, and never on Advanced.
 
 Reading a `.kit` file unlocks a new command, with the falling-character
-rain. Commands from easier levels are ready from the start. Each level's
+rain. Its lines land out of the rain and settle onto white bars; A or B
+continues. Commands from easier levels are ready from the start. Each level's
 own commands come from kits you find along the way.
 
 You win by finding the target file and decoding or reading it: its
 contents are the "flag". Later levels let you find the target before you
 have the tool to read it. The win screen then paints a white rabbit out of
-the rain (original art in `rabbit_art.h`).
+the rain (original art in `rabbit_art.h`), "Case Complete" lands on white
+bars beside it, and the rain drains away.
 
 ## Categories and levels
 

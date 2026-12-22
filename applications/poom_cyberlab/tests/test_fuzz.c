@@ -21,11 +21,13 @@ int main(int argc, char** argv)
             unsigned roll = cl_rand(&r) % 100;
             // Lean on A and Down so cases actually move along.
             ClKey key = roll < 30 ? CK_A
-                        : roll < 55 ? CK_DOWN
-                        : roll < 65 ? CK_UP
-                        : roll < 77 ? CK_RIGHT
-                        : roll < 87 ? CK_LEFT
-                        : roll < 97 ? CK_B
+                        : roll < 52 ? CK_DOWN
+                        : roll < 61 ? CK_UP
+                        : roll < 72 ? CK_RIGHT
+                        : roll < 82 ? CK_LEFT
+                        : roll < 91 ? CK_B
+                        : roll < 94 ? CK_SCROLL_UP
+                        : roll < 97 ? CK_SCROLL_DOWN
                                     : CK_HOLD_A;
             if(!cl_game_key(&g, key))
             {
@@ -44,6 +46,7 @@ int main(int argc, char** argv)
             assert(g.nqueue <= QUEUE);
             assert(g.field < 2 && g.level < LEVELS && g.pick < PICKS);
             assert(g.cust_row <= CATEGORIES && g.roll_t <= 5);
+            assert(g.scroll <= HIST);
             if(g.screen == SCR_CUSTOM)
                 customs++;
             if(g.screen == SCR_TERM && !cl_game_busy(&g))

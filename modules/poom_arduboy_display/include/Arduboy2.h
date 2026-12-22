@@ -80,6 +80,10 @@ uint8_t *poom_arduboy_get_buffer(void);
 // Optional runtime override for SH1106 column shift (circular).
 void poom_arduboy_set_x_shift(int8_t shift);
 
+// Send one 8-pixel-tall page (0-7) of the framebuffer to the screen.
+// Lets a caller skip pages that haven't changed since the last frame.
+void poom_arduboy_display_page(uint8_t page);
+
 #ifdef __cplusplus
 }
 #endif

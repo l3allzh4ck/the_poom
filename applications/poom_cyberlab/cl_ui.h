@@ -44,8 +44,13 @@ typedef struct
 {
     ClDrop drop[RAIN_COLS];
     ClLander land[LANDERS];
-    uint8_t nland, frame, invert_at, done_at;
+    uint8_t nland, invert_at, done_at;
+    uint16_t frame;
     bool draining, win;
+    bool banner;      // row 2 is the full-width New Command bar
+    uint8_t bars;     // rows (bit per row) that sit on a white bar once landed
+    uint16_t bar_from[8]; // frame each bar row finished landing (0: not yet)
+    uint8_t bar_x0;   // left edge of the text bars, in pixels
     ClLine row[8]; // banner on row 2, info row 4, contact rows 6-7
 } ClRain;
 
@@ -68,6 +73,7 @@ typedef struct
     ClLine queue[QUEUE];
     uint8_t nqueue, qline, qchar, page;
     bool paused, quit_ask;
+    uint8_t scroll; // history rows scrolled up from the bottom
     uint8_t after; // what follows the typing: nothing, rain or win
     uint8_t sel[MAX_SLOTS], slot, help_cmd;
     uint32_t now, last_frame, blink_from, frames;
@@ -76,7 +82,6 @@ typedef struct
     uint16_t intro;   // intro frame count
     uint16_t wipe_done;           // intro frame the rain finished wiping
     uint8_t reveal[RAIN_COLS];    // how far down the rain has wiped each column
-    uint32_t pulse_from;          // frame the chevron pulse restarts from
     uint32_t paw_from; // when the paw print started flashing
     bool paw_pending;
     uint8_t fb[CL_FB];

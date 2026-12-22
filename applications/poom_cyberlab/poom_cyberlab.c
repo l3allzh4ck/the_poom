@@ -17,8 +17,43 @@
 // The callback touches only static storage, even during unsubscription.
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 static bool active;
-static int pending = -1;
+static TaskHandle_t game_task;
 
+// Presses queue up so quick taps aren't lost while a frame is drawing.
+enum
+{
+    KEYQ = 8
+};
+static int8_t keyq[KEYQ];
+static uint8_t qhead, qlen;
+static bool a_long, b_down, b_used;
+
+static void push_key(int key)
+{
+    if(qlen < KEYQ)
+    {
+        keyq[(qhead + qlen) % KEYQ] = (int8_t)key;
+        qlen++;
+    }
+}
+
+static int pop_key(void)
+{
+    int key = -1;
+    portENTER_CRITICAL(&lock);
+    if(qlen)
+    {
+        key   = keyq[qhead];
+        qhead = (uint8_t)((qhead + 1) % KEYQ);
+        qlen--;
+    }
+    portEXIT_CRITICAL(&lock);
+    return key;
+}
+
+// Arrows act the moment they go down rather than waiting for a click to
+// be confirmed. A acts on release unless it was held for help. B acts on
+// release unless Up/Down were pressed while it was held, which scrolls.
 static void button(const poom_sbus_msg_t* msg, void* ctx)
 {
     (void)ctx;
@@ -26,37 +61,66 @@ static void button(const poom_sbus_msg_t* msg, void* ctx)
     if(!msg || msg->len < sizeof(ev))
         return;
     memcpy(&ev, msg->data, sizeof(ev));
-    bool held = ev.button == BUTTON_A && ev.event == BUTTON_LONG_PRESS_START;
-    if(!held && ev.event != BUTTON_SINGLE_CLICK)
-        return;
-    int key;
+    bool down = ev.event == BUTTON_PRESS_DOWN;
+    int key   = -1;
+    portENTER_CRITICAL(&lock);
     switch(ev.button)
     {
         case BUTTON_A:
-            key = held ? CK_HOLD_A : CK_A;
+            if(down)
+                a_long = false;
+            else if(ev.event == BUTTON_LONG_PRESS_START)
+            {
+                a_long = true;
+                key    = CK_HOLD_A;
+            }
+            else if(ev.event == BUTTON_PRESS_UP && !a_long)
+                key = CK_A;
             break;
         case BUTTON_B:
-            key = CK_B;
-            break;
-        case BUTTON_LEFT:
-            key = CK_LEFT;
-            break;
-        case BUTTON_RIGHT:
-            key = CK_RIGHT;
+            if(down)
+            {
+                b_down = true;
+                b_used = false;
+            }
+            else if(ev.event == BUTTON_PRESS_UP)
+            {
+                if(b_down && !b_used)
+                    key = CK_B;
+                b_down = false;
+            }
             break;
         case BUTTON_UP:
-            key = CK_UP;
-            break;
         case BUTTON_DOWN:
-            key = CK_DOWN;
+            if(down)
+            {
+                bool up = ev.button == BUTTON_UP;
+                if(b_down)
+                {
+                    b_used = true;
+                    key    = up ? CK_SCROLL_UP : CK_SCROLL_DOWN;
+                }
+                else
+                    key = up ? CK_UP : CK_DOWN;
+            }
+            break;
+        case BUTTON_LEFT:
+        case BUTTON_RIGHT:
+            if(down)
+            {
+                b_used = b_down; // a B held for this isn't also a tap
+                key    = ev.button == BUTTON_LEFT ? CK_LEFT : CK_RIGHT;
+            }
             break;
         default:
-            return;
+            break;
     }
-    portENTER_CRITICAL(&lock);
-    if(pending == -1)
-        pending = key;
+    if(key >= 0 && active)
+        push_key(key);
+    TaskHandle_t task = game_task;
     portEXIT_CRITICAL(&lock);
+    if(key >= 0 && task)
+        xTaskNotifyGive(task); // wake the game loop now, not at its next poll
 }
 
 typedef struct
@@ -69,7 +133,8 @@ static void release(Session* s)
 {
     heap_caps_free(s);
     portENTER_CRITICAL(&lock);
-    active = false;
+    active    = false;
+    game_task = NULL;
     portEXIT_CRITICAL(&lock);
 }
 
@@ -88,24 +153,29 @@ static void game(void* arg)
     ESP_LOGI("CyberLab", "terminal edition started");
     for(;;)
     {
-        portENTER_CRITICAL(&lock);
-        int key = pending;
-        pending = -1;
-        portEXIT_CRITICAL(&lock);
-        if(key >= 0 && !cl_game_key(g, (ClKey)key))
+        bool quit = false;
+        for(int key; !quit && (key = pop_key()) >= 0;)
+            quit = !cl_game_key(g, (ClKey)key);
+        if(quit)
             break;
         cl_game_tick(g, now_ms());
         cl_game_draw(g);
-        // Only talk to the screen when the picture changed.
-        if(memcmp(g->fb, s->shown, CL_FB))
+        // The screen link is slow (a whole frame takes ~90 ms at 100 kHz),
+        // so only the 8-pixel-tall pages that changed are sent.
+        uint8_t* out = poom_arduboy_get_buffer();
+        for(uint8_t page = 0; page < CL_H / 8; page++)
         {
-            memcpy(poom_arduboy_get_buffer(), g->fb, CL_FB);
-            poom_arduboy_display();
-            memcpy(s->shown, g->fb, CL_FB);
+            unsigned at = (unsigned)page * CL_W;
+            if(memcmp(g->fb + at, s->shown + at, CL_W))
+            {
+                memcpy(out + at, g->fb + at, CL_W);
+                poom_arduboy_display_page(page);
+                memcpy(s->shown + at, g->fb + at, CL_W);
+            }
         }
-        // Animations run at 20 frames a second; idle screens poll a bit
-        // slower but still react to a press within 50 ms.
-        vTaskDelay(pdMS_TO_TICKS(cl_game_busy(g) ? 20 : 40) + 1);
+        // Animations run at 20 frames a second; a press wakes the loop at
+        // once instead of waiting for the next poll.
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(cl_game_busy(g) ? 20 : 40) + 1);
     }
     ESP_LOGI("CyberLab", "exit");
     poom_sbus_unsubscribe_cb("input/button", button, NULL);
@@ -121,8 +191,9 @@ bool poom_cyberlab_start(void)
     bool busy = active;
     if(!busy)
     {
-        active  = true;
-        pending = -1;
+        active = true;
+        qhead = qlen = 0;
+        a_long = b_down = b_used = false;
     }
     portEXIT_CRITICAL(&lock);
     if(busy)
@@ -135,8 +206,14 @@ bool poom_cyberlab_start(void)
         cl_game_init(&s->game, esp_random());
         if(poom_sbus_subscribe_cb("input/button", button, NULL))
         {
-            if(xTaskCreate(game, "cyberlab", 6144, s, 4, NULL) == pdPASS)
+            TaskHandle_t task = NULL;
+            if(xTaskCreate(game, "cyberlab", 6144, s, 4, &task) == pdPASS)
+            {
+                portENTER_CRITICAL(&lock);
+                game_task = task;
+                portEXIT_CRITICAL(&lock);
                 return true;
+            }
             poom_sbus_unsubscribe_cb("input/button", button, NULL);
         }
     }

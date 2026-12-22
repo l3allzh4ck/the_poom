@@ -24,7 +24,9 @@ typedef enum
     CK_B,
     CK_HOLD_A,
     CK_LEFT,
-    CK_RIGHT
+    CK_RIGHT,
+    CK_SCROLL_UP, // Up/Down while B is held: scroll the terminal
+    CK_SCROLL_DOWN
 } ClKey;
 
 typedef enum

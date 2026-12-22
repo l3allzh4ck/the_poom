@@ -177,6 +177,19 @@ int main(int argc, char** argv)
                 bad++;
                 continue;
             }
+            if(s == 1)
+            {
+                // B+Up scrolls back through the brief; an arrow jumps back.
+                uint8_t was = g.sel[0];
+                press(CK_SCROLL_UP);
+                bool up = g.scroll == 1;
+                press(CK_DOWN);
+                if(!up || g.scroll || g.sel[0] != was)
+                {
+                    printf("level %u: scrollback didn't work\n", level);
+                    bad++;
+                }
+            }
             copy = g.world;
             memset(&k, 0, sizeof k);
             k.w = &copy;

@@ -189,6 +189,14 @@ void poom_arduboy_display(void)
     }
 }
 
+void poom_arduboy_display_page(uint8_t page)
+{
+    if (page < (uint8_t)(ARDUBOY_HEIGHT / 8))
+    {
+        flush_page_shifted_((int)page);
+    }
+}
+
 void poom_arduboy_set_cursor(int16_t x, int16_t y)
 {
     s_cursor_x = x;
