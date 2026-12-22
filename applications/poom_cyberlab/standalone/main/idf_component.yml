@@ -1,0 +1,3 @@
+dependencies:
+  espressif/button: "4.2.1"
+  espressif/cmake_utilities: "1.1.1"
