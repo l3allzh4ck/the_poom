@@ -75,17 +75,17 @@ esp_err_t wd_wifi_deinit(void)
     if(wifi_handler) { (void)esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_instance); wifi_handler = false; }
     if(ip_handler) { (void)esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, ip_instance); ip_handler = false; }
     if(borrowed_snapshot && station) {
+        /* Best effort: an aborted restore left Wardrive owning a borrowed
+         * netif, so every later scan/join said WIFI INIT FAILED until reboot.
+         * IDF refuses to set an empty (0.0.0.0) DNS server, so skip those, and
+         * put a DHCP client that was INIT (Wi-Fi stopped) back to INIT, not
+         * STOPPED, or the next station join never gets an IP. */
         (void)esp_netif_dhcpc_stop(station);
-        result = esp_netif_set_ip_info(station, &previous_ip);
-        if(result != ESP_OK) return result;
-        for(unsigned i=0;i<ESP_NETIF_DNS_MAX;i++) {
-            result = esp_netif_set_dns_info(station, (esp_netif_dns_type_t)i, &previous_dns[i]);
-            if(result != ESP_OK) return result;
-        }
-        if(previous_dhcp == ESP_NETIF_DHCP_STARTED) {
-            result = esp_netif_dhcpc_start(station);
-            if(result != ESP_OK) return result;
-        }
+        (void)esp_netif_set_ip_info(station, &previous_ip);
+        for(unsigned i=0;i<ESP_NETIF_DNS_MAX;i++)
+            if(!ESP_IP_IS_ANY(previous_dns[i].ip))
+                (void)esp_netif_set_dns_info(station, (esp_netif_dns_type_t)i, &previous_dns[i]);
+        if(previous_dhcp != ESP_NETIF_DHCP_STOPPED) (void)esp_netif_dhcpc_start(station);
         borrowed_snapshot = false;
     }
     if(netif_owned) { esp_netif_destroy_default_wifi(station); netif_owned = false; }
