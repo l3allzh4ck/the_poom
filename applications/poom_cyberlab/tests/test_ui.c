@@ -102,6 +102,17 @@ int main(int argc, char** argv)
         for(unsigned s = 1; s <= seeds; s++)
         {
             cl_game_init(&g, s * 7919u + level);
+            if(s % 3 == 0) // sometimes watch the whole intro
+                for(unsigned i = 0; i < 400 && g.screen == SCR_INTRO; i++)
+                    frame();
+            else
+                press(CK_A); // skip the intro
+            if(g.screen != SCR_HOME)
+            {
+                printf("intro didn't reach the menu\n");
+                bad++;
+                continue;
+            }
             press(CK_A); // general skills
             for(unsigned i = 0; i < level; i++)
                 press(CK_DOWN);

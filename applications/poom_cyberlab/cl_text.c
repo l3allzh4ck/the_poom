@@ -269,5 +269,54 @@ unsigned cl_after_unlock(const ClWorld* w, const ClPlay* p, ClLine* out, unsigne
 unsigned cl_win_lines(const ClWorld* w, ClLine* out, unsigned max)
 {
     (void)w;
-    return say(out, 0, max, "That's the one. Good work. I'll be in touch.");
+    unsigned n = say(out, 0, max, "That's the one. Good work. I'll be in touch.");
+    if(n < max)
+        cl_copy(out[n++], sizeof out[0], "   - White Rabbit");
+    return n;
+}
+
+// Where a paw print points when you're stuck: the entry in this folder to
+// pick next (a file, or the folder on the way), ".." to go up, or NONE.
+static unsigned want_node(const ClWorld* w, const ClPlay* p)
+{
+    unsigned want = NONE;
+    if(p->progress < w->nsteps)
+    {
+        const ClStep* s = &w->step[p->progress];
+        if(s->unlock != NONE && !((p->unlocks >> s->unlock) & 1u))
+            return w->kit_of[s->unlock];
+        if(s->node == NONE || s->dir == NONE)
+            return NONE;
+        want = s->node;
+        if(s->kind == S_GIT && !w->repo.on_dev)
+            want = w->repo.dir;
+    }
+    else
+    {
+        if(w->target_unlock != NONE && !((p->unlocks >> w->target_unlock) & 1u))
+            return w->kit_of[w->target_unlock];
+        if(w->target_kind == T_ENC && !((p->unlocks >> U_GCC) & 1u))
+            return w->kit_of[U_GCC];
+        want = w->target;
+    }
+    if(want != NONE && (w->node[want].flags & NF_PACKED))
+        want = w->node[want].arg; // the zip it's in
+    return want;
+}
+
+unsigned cl_paw(const ClWorld* w, const ClPlay* p)
+{
+    unsigned want = want_node(w, p);
+    if(want == NONE || w->node[want].box != p->box)
+        return NONE;
+    unsigned cwd = p->cwd[p->box];
+    // Walk up from the wanted entry until we reach this folder.
+    unsigned at = want;
+    while(w->node[at].parent != NONE)
+    {
+        if(w->node[at].parent == cwd)
+            return (w->node[at].flags & NF_SEEN) ? at : NONE;
+        at = w->node[at].parent;
+    }
+    return w->node[cwd].parent != NONE ? CL_PAW_UP : NONE;
 }

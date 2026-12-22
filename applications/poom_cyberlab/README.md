@@ -4,6 +4,13 @@ A fictional, offline Red Team training game for the POOM. Everything you
 "hack" is made up and lives in memory: no real network, box or radio is
 touched. Launch it from **THE GAMER → GAME SLOT**.
 
+## Opening
+
+The game opens on a terminal that types "Wake up, Operator." and "A white
+rabbit waits.", then the words break apart into falling rain and the
+CyberLab title lands out of it. Any button skips to the menu. The name is
+one constant, `CL_INTRO_NAME` in `cl_ui.c`.
+
 ## Playing
 
 The screen is a bare terminal. An unknown contact types out your brief and
@@ -20,6 +27,10 @@ sometimes nudges you. You build commands with the buttons, no typing:
 Files and folders only become choices after `ls` has shown them, and
 hidden ones need `ls -a`. Paths you've been told about become `cd`
 choices too, like `cd /srv/ops`.
+
+If you're stuck for a while, a small paw print flashes twice beside the
+file or folder you need, when it's on the reel: after 3 commands on Cyber
+Noob, 6 on Beginner, 10 on Intermediate, and never on Advanced.
 
 Reading a `.kit` file unlocks a new command, with the falling-character
 rain. Commands from easier levels are ready from the start. Each level's

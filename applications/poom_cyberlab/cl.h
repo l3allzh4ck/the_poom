@@ -296,6 +296,11 @@ unsigned cl_after_unlock(const ClWorld* w,
                          ClLine* out,
                          unsigned max);
 unsigned cl_win_lines(const ClWorld* w, ClLine* out, unsigned max);
+enum
+{
+    CL_PAW_UP = 0xFE // the paw points at ".."
+};
+unsigned cl_paw(const ClWorld* w, const ClPlay* p);
 void cl_path(const ClWorld* w, unsigned node, char* buf, unsigned size);
 unsigned cl_wrap(const char* text,
                  const char* first,

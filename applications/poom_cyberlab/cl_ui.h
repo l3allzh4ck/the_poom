@@ -14,6 +14,7 @@ enum
 
 typedef enum
 {
+    SCR_INTRO,
     SCR_HOME,
     SCR_LEVEL,
     SCR_TERM,
@@ -32,7 +33,7 @@ typedef struct
 
 typedef struct
 {
-    uint8_t x, row, start, len;
+    uint8_t x, row, start, len, origin; // origin: first row a trail may use
     int8_t head;
     char ch, cell[RAIN_ROWS];
     bool landed, art; // art: paints a 4x6 patch of the rabbit
@@ -43,7 +44,7 @@ typedef struct
     ClDrop drop[RAIN_COLS];
     ClLander land[LANDERS];
     uint8_t nland, frame, invert_at, done_at;
-    bool draining, win;
+    bool draining, win, intro;
     ClLine row[8]; // banner on row 2, info row 4, contact rows 6-7
 } ClRain;
 
@@ -64,6 +65,9 @@ typedef struct
     uint32_t now, last_frame, blink_from, frames;
     ClRain rain;
     uint8_t wait;
+    uint16_t intro;   // intro frame count
+    uint32_t paw_from; // when the paw print started flashing
+    bool paw_pending;
     uint8_t fb[CL_FB];
 } ClGame;
 

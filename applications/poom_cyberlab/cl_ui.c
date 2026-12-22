@@ -14,6 +14,9 @@ enum
     AFTER_WIN
 };
 
+// The intro greets the player by this name. Swap it in one place.
+#define CL_INTRO_NAME "Operator"
+
 static const char* const categories[CATEGORIES] = {
     "General Skills", "Cryptography", "Forensics", "Web", "Reversing"};
 
@@ -71,6 +74,11 @@ static void type_step(ClGame* g, unsigned chars)
     {
         g->nqueue = g->qline = g->qchar = 0;
         g->blink_from         = g->now;
+        if(g->paw_pending)
+        {
+            g->paw_pending = false;
+            g->paw_from    = g->now ? g->now : 1;
+        }
     }
 }
 
@@ -306,7 +314,7 @@ static void rain_step(ClGame* g)
         if(l->head - l->len <= RAIN_ROWS)
             any = true;
     }
-    if(r->draining && !any && !r->win)
+    if(r->draining && !any && !r->win && !r->intro)
     {
         g->screen = SCR_TERM;
         char line[24];
@@ -324,6 +332,14 @@ static bool rain_landed(const ClRain* r)
 {
     for(unsigned i = 0; i < r->nland; i++)
         if(!r->land[i].landed)
+            return false;
+    return true;
+}
+
+static bool rain_landed_title(const ClRain* r)
+{
+    for(unsigned i = 0; i < r->nland; i++)
+        if(r->land[i].row != 255 && !r->land[i].landed)
             return false;
     return true;
 }
@@ -385,7 +401,7 @@ static void draw_rain(ClGame* g)
                         left |= r->land[i].x == (c - 1) * 6 + 1;
                         right |= r->land[i].x == (c + 1) * 6 + 1;
                     }
-                if(left && right && nb < LANDERS + 4 && !r->win)
+                if(left && right && nb < LANDERS + 4 && !r->win && !r->intro)
                     box[nb++] = (Box){(int16_t)(c * 6 - 1), (int16_t)(row * 8 - 1),
                                       (int16_t)(c * 6 + 5), (int16_t)(row * 8 + 7)};
             }
@@ -412,7 +428,7 @@ static void draw_rain(ClGame* g)
         for(int row = 0; row < RAIN_ROWS; row++)
         {
             int age = l->head - row;
-            if(age < 0 || age >= l->len || (l->art && row >= l->row))
+            if(age < 0 || age >= l->len || (l->art && row >= l->row) || row < l->origin)
                 continue;
             int y = row * 6;
             if(!hits(box, nb, l->x, y))
@@ -440,13 +456,148 @@ static void draw_rain(ClGame* g)
             gfx_char(fb, l->x - 1, l->row * 8, l->ch, !(inv && l->row == 2));
     }
     bool blink = (g->frames / 10) % 2 == 0;
-    if(r->frame >= r->done_at && !r->draining && blink)
+    if(r->frame >= r->done_at && !r->draining && blink && !r->intro)
     {
         if(r->win)
             gfx_fill(fb, TEXT_X + 7 * 6 + 1, 48, 5, 7, 1);
         else
             gfx_fill(fb, CL_W - 6, 56, 5, 7, 1);
     }
+}
+
+
+// ------------------------------------------------------------------ intro
+// A terminal greets you, the words break apart into rain, and the title
+// lands out of it. A skips straight to the menu.
+enum
+{
+    IN_TYPE1 = 16, // first frame of typing
+    IN_CHAR  = 2,  // frames per typed character
+    IN_HOLD1 = 16,
+    IN_HOLD2 = 26
+};
+
+static void intro_lines(ClLine a, ClLine b)
+{
+    cl_copy(a, sizeof(ClLine), "Wake up, ");
+    cl_cat(a, sizeof(ClLine), CL_INTRO_NAME);
+    cl_cat(a, sizeof(ClLine), ".");
+    cl_copy(b, sizeof(ClLine), "A white rabbit waits.");
+}
+
+typedef struct
+{
+    unsigned type2, hold2, dissolve;
+} IntroTimes;
+
+static IntroTimes intro_times(void)
+{
+    ClLine a, b;
+    intro_lines(a, b);
+    IntroTimes t;
+    t.type2    = IN_TYPE1 + (unsigned)strlen(a) * IN_CHAR + IN_HOLD1;
+    t.hold2    = t.type2 + (unsigned)strlen(b) * IN_CHAR;
+    t.dissolve = t.hold2 + IN_HOLD2;
+    return t;
+}
+
+static void start_dissolve(ClGame* g)
+{
+    ClRain* r = &g->rain;
+    memset(r, 0, sizeof *r);
+    r->intro     = true;
+    r->invert_at = 255;
+    ClLine a, b;
+    intro_lines(a, b);
+    cl_copy(r->row[3], sizeof r->row[0], a);
+    cl_copy(r->row[4], sizeof r->row[0], b);
+    // Every letter lets go and falls as a trail of rain.
+    for(unsigned line = 3; line <= 4; line++)
+        for(unsigned c = 0; r->row[line][c] && r->nland < LANDERS; c++)
+        {
+            if(r->row[line][c] == ' ')
+                continue;
+            ClLander* l = &r->land[r->nland++];
+            memset(l, 0, sizeof *l);
+            l->x      = (uint8_t)(c * 6 + 1);
+            l->row    = 255; // never lands
+            l->ch     = r->row[line][c];
+            l->origin = (uint8_t)(line * 8 / 6);
+            l->head   = (int8_t)(l->origin - 1);
+            l->len    = (uint8_t)(5 + cl_rand(&g->rng) % 4);
+            l->start  = (uint8_t)(1 + cl_rand(&g->rng) % 16);
+            for(unsigned i = 0; i < RAIN_ROWS; i++)
+                l->cell[i] = gfx_tiny_random(&g->rng);
+        }
+    for(unsigned c = 0; c < RAIN_COLS; c++)
+        r->drop[c].live = false; // the rain builds up from nothing
+    // Then the title lands out of the rain.
+    cl_copy(r->row[6], sizeof r->row[0], "");
+    add_landers(g, "CyberLab", 3, 34, true, 36);
+    r->done_at = (uint8_t)(last_start(r, 3) + 22);
+}
+
+static void finish_intro(ClGame* g)
+{
+    g->screen     = SCR_HOME;
+    g->menu       = 0;
+    g->blink_from = g->now;
+}
+
+static void intro_step(ClGame* g)
+{
+    IntroTimes t = intro_times();
+    if(g->intro < 1000)
+        g->intro++;
+    if(g->intro == t.dissolve)
+        start_dissolve(g);
+    if(g->intro > t.dissolve)
+    {
+        rain_step(g);
+        if(g->rain.frame >= g->rain.done_at && rain_landed_title(&g->rain))
+            finish_intro(g);
+    }
+}
+
+static void draw_intro(ClGame* g)
+{
+    IntroTimes t = intro_times();
+    uint8_t* fb  = g->fb;
+    ClLine a, b;
+    intro_lines(a, b);
+    if(g->intro > t.dissolve)
+    {
+        draw_rain(g);
+        // Letters that haven't let go yet.
+        for(unsigned i = 0; i < g->rain.nland; i++)
+        {
+            const ClLander* l = &g->rain.land[i];
+            if(l->row == 255 && g->rain.frame < l->start)
+                gfx_char(fb, l->x - 1, l->origin == 4 ? 24 : 32, l->ch, true);
+        }
+        return;
+    }
+    unsigned n1 = g->intro < IN_TYPE1 ? 0 : (g->intro - IN_TYPE1) / IN_CHAR;
+    if(n1 > strlen(a))
+        n1 = (unsigned)strlen(a);
+    unsigned n2 = g->intro < t.type2 ? 0 : (g->intro - t.type2) / IN_CHAR;
+    if(n2 > strlen(b))
+        n2 = (unsigned)strlen(b);
+    char part[24];
+    cl_copy(part, n1 + 1 < sizeof part ? n1 + 1 : sizeof part, a);
+    gfx_text(fb, 0, 24, part);
+    unsigned crow = 3, ccol = n1;
+    if(g->intro >= t.type2)
+    {
+        cl_copy(part, n2 + 1 < sizeof part ? n2 + 1 : sizeof part, b);
+        gfx_text(fb, 0, 32, part);
+        crow = 4;
+        ccol = n2;
+    }
+    bool typing_now = (g->intro >= IN_TYPE1 && n1 < strlen(a)) ||
+                      (g->intro >= t.type2 && n2 < strlen(b));
+    if(typing_now || (g->intro / 10) % 2 == 0)
+        gfx_fill(fb, (int)ccol * 6, (int)crow * 8, 5, 7, 1);
 }
 
 // ------------------------------------------------------------------ running
@@ -467,6 +618,11 @@ static void after_output(ClGame* g)
     }
     unsigned n = cl_hint(&g->world, &g->play, l, 8);
     queue_lines(g, l, n);
+    // Stuck for a while? A paw print flashes by the entry you need.
+    static const uint8_t every[LEVELS] = {3, 6, 10, 0};
+    unsigned k = every[g->world.level];
+    if(k && g->play.since_progress && g->play.since_progress % k == 0)
+        g->paw_pending = true;
 }
 
 static void run(ClGame* g)
@@ -501,11 +657,13 @@ void cl_game_init(ClGame* g, uint32_t seed)
 {
     memset(g, 0, sizeof *g);
     g->rng    = seed ? seed : 0xC0FFEEu;
-    g->screen = SCR_HOME;
+    g->screen = SCR_INTRO;
 }
 
 bool cl_game_busy(const ClGame* g)
 {
+    if(g->screen == SCR_INTRO)
+        return true;
     if(g->screen == SCR_WIN)
         return !rain_landed(&g->rain) || g->rain.frame < g->rain.done_at;
     return g->screen == SCR_RAIN || typing(g) || g->after != AFTER_NONE;
@@ -596,6 +754,10 @@ bool cl_game_key(ClGame* g, ClKey key)
 {
     switch(g->screen)
     {
+        case SCR_INTRO:
+            (void)key; // any button skips; no prompt on screen
+            finish_intro(g);
+            return true;
         case SCR_HOME:
             if(key == CK_UP)
                 g->menu = (uint8_t)((g->menu + CATEGORIES) % (CATEGORIES + 1));
@@ -681,7 +843,9 @@ void cl_game_tick(ClGame* g, uint32_t ms)
         g->last_frame += FRAME_MS;
         g->frames++;
         steps++;
-        if(g->screen == SCR_RAIN || g->screen == SCR_WIN)
+        if(g->screen == SCR_INTRO)
+            intro_step(g);
+        else if(g->screen == SCR_RAIN || g->screen == SCR_WIN)
             rain_step(g);
         else if(typing(g))
             type_step(g, TYPE_RATE);
@@ -790,6 +954,24 @@ static void build_prompt(const ClGame* g, Prompt* p)
     }
 }
 
+// A small paw print: three toes over a pad.
+static void paw(uint8_t* fb, int x, int y)
+{
+    static const uint8_t rows[5] = {0x15, 0x00, 0x0E, 0x1F, 0x0E};
+    for(int r = 0; r < 5; r++)
+        for(int c = 0; c < 5; c++)
+            if(rows[r] >> (4 - c) & 1u)
+                gfx_pixel(fb, x + c, y + 1 + r, true);
+}
+
+static bool paw_on(const ClGame* g)
+{
+    if(!g->paw_from)
+        return false;
+    uint32_t t = g->now - g->paw_from;
+    return t < 1200 && (t / 300) % 2 == 0; // two flashes
+}
+
 static void draw_term(ClGame* g)
 {
     uint8_t* fb = g->fb;
@@ -858,6 +1040,29 @@ static void draw_term(ClGame* g)
         if(n > 2 || cur == 0)
             gfx_text(fb, sx, 56, *next ? next : "_");
     }
+    if(n && paw_on(g))
+    {
+        unsigned want = cl_paw(&g->world, &g->play);
+        const char* name = want == CL_PAW_UP ? ".."
+                           : want == NONE    ? NULL
+                                             : g->world.node[want].name;
+        unsigned cur = g->sel[g->slot];
+        if(name && cur < n)
+        {
+            const char* shown[3] = {n > 1 ? l[(cur + n - 1) % n] : NULL, l[cur],
+                                    n > 1 ? l[(cur + 1) % n] : NULL};
+            static const int ys[3] = {40, 48, 56};
+            for(unsigned i = 0; i < 3; i++)
+                if(shown[i] && !strcmp(shown[i], name))
+                {
+                    int px = sx + (int)strlen(shown[i]) * 6 + (i == 1 ? 8 : 2);
+                    if(px > CL_W - 6)
+                        px = CL_W - 6;
+                    paw(fb, px, ys[i]);
+                    break;
+                }
+        }
+    }
 }
 
 static void draw_help(ClGame* g)
@@ -888,6 +1093,9 @@ void cl_game_draw(ClGame* g)
     gfx_clear(g->fb);
     switch(g->screen)
     {
+        case SCR_INTRO:
+            draw_intro(g);
+            break;
         case SCR_HOME:
         case SCR_LEVEL:
             draw_menu(g);
