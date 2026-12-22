@@ -98,26 +98,85 @@ int main(int argc, char** argv)
     if(argc > 2)
         dump = fopen(argv[2], "wb");
     unsigned bad = 0;
+    // Menu rules: a locked category doesn't start, Custom needs a tick,
+    // B goes back from Custom, and B then B on the menu stays put.
+    cl_game_init(&g, 99);
+    press(CK_A);
+    press(CK_RIGHT);
+    press(CK_DOWN);
+    press(CK_DOWN); // Cryptography, locked
+    press(CK_A);
+    if(g.screen != SCR_MENU || !g.note)
+    {
+        printf("menu: locked category started\n");
+        bad++;
+    }
+    while(g.pick != PICKS - 1)
+        press(CK_DOWN);
+    press(CK_A); // Custom
+    press(CK_A); // untick General Skills
+    press(CK_UP);
+    press(CK_A); // Start with nothing ticked
+    if(g.screen != SCR_CUSTOM)
+    {
+        printf("custom: started with nothing ticked\n");
+        bad++;
+    }
+    press(CK_B);
+    press(CK_B);
+    press(CK_B);
+    if(g.screen != SCR_MENU)
+    {
+        printf("menu: back/leave handling wrong\n");
+        bad++;
+    }
     for(unsigned level = 0; level < LEVELS; level++)
         for(unsigned s = 1; s <= seeds; s++)
         {
             cl_game_init(&g, s * 7919u + level);
             if(s % 3 == 0) // sometimes watch the whole intro
-                for(unsigned i = 0; i < 400 && g.screen == SCR_INTRO; i++)
+                for(unsigned i = 0; i < 900 && g.screen == SCR_INTRO; i++)
                     frame();
             else
                 press(CK_A); // skip the intro
-            if(g.screen != SCR_HOME)
+            if(g.screen != SCR_MENU)
             {
                 printf("intro didn't reach the menu\n");
                 bad++;
                 continue;
             }
-            press(CK_A); // general skills
-            for(unsigned i = 0; i < level; i++)
+            // Roll the difficulty to this level (the menu keeps the last pick).
+            while(g.level != level)
                 press(CK_DOWN);
-            press(CK_A); // start the case
+            press(CK_RIGHT);
+            if(s % 4 == 0)
+            {
+                // Custom: roll back from Mixed, open the checklist, then Start.
+                while(g.pick != PICKS - 1)
+                    press(CK_UP);
+                press(CK_A);
+                if(g.screen != SCR_CUSTOM)
+                {
+                    printf("custom didn't open\n");
+                    bad++;
+                    continue;
+                }
+                press(CK_UP); // wraps to Start
+                press(CK_A);
+            }
+            else
+            {
+                while(g.pick != 0 && g.pick != 1)
+                    press(CK_DOWN);
+                press(CK_A); // start the case
+            }
             settle();
+            if(g.screen != SCR_TERM)
+            {
+                printf("level %u seed %u: case didn't start\n", level, s);
+                bad++;
+                continue;
+            }
             copy = g.world;
             memset(&k, 0, sizeof k);
             k.w = &copy;
@@ -155,9 +214,9 @@ int main(int argc, char** argv)
                 bad++;
                 continue;
             }
-            // From the win screen, B goes home.
+            // From the win screen, B goes back to the menu.
             press(CK_B);
-            if(g.screen != SCR_HOME)
+            if(g.screen != SCR_MENU)
             {
                 printf("win: B didn't go home\n");
                 bad++;

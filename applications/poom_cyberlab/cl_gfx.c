@@ -56,6 +56,15 @@ void gfx_text(uint8_t* fb, int x, int y, const char* s)
         gfx_char(fb, x, y, *s, true);
 }
 
+bool gfx_glyph(char c, int col, int row)
+{
+    if(c < 0x20 || c > 0x7E)
+        c = '?';
+    if(col < 0 || col > 4 || row < 0 || row > 6)
+        return false;
+    return poom_arduboy_font5x7[(unsigned)(c - 0x20) * 5u + (unsigned)col] >> row & 1u;
+}
+
 // An original 3x5 glyph set for the rain. Each glyph is five rows of
 // three bits, top row first, high bit on the left.
 static const struct
@@ -86,6 +95,28 @@ enum
 // 4x4 ordered dither: a pixel shows when its threshold is below level.
 static const uint8_t bayer[4][4] = {
     {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+
+bool gfx_dither(int x, int y, unsigned level)
+{
+    return bayer[y & 3][x & 3] < level;
+}
+
+void gfx_text_fx(uint8_t* fb, int x, int y, const char* s, unsigned level,
+                 bool grey, int x0, int x1, int y0, int y1, bool on)
+{
+    for(; *s; s++, x += 6)
+        for(int col = 0; col < 5; col++)
+            for(int row = 0; row < 7; row++)
+            {
+                int px = x + col, py = y + row;
+                if(px < x0 || px >= x1 || py < y0 || py >= y1 || px < 0 || py < 0)
+                    continue;
+                if(!gfx_glyph(*s, col, row) || (grey && !gfx_dither(px, py, 12)))
+                    continue;
+                if(gfx_dither(px, py, level))
+                    gfx_pixel(fb, px, py, on);
+            }
+}
 
 void gfx_tiny(uint8_t* fb, int x, int y, char c, unsigned level)
 {

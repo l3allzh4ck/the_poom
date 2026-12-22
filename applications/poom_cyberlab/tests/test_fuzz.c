@@ -12,7 +12,7 @@ int main(int argc, char** argv)
 {
     unsigned runs = argc > 1 ? (unsigned)atoi(argv[1]) : 200;
     uint32_t r = 12345, ms = 1000;
-    unsigned wins = 0, rains = 0, cases = 0;
+    unsigned wins = 0, rains = 0, cases = 0, customs = 0;
     for(unsigned run = 0; run < runs; run++)
     {
         cl_game_init(&g, run * 2654435761u + 1);
@@ -42,6 +42,10 @@ int main(int argc, char** argv)
             assert(g.screen <= SCR_WIN);
             assert(g.nhist <= HIST);
             assert(g.nqueue <= QUEUE);
+            assert(g.field < 2 && g.level < LEVELS && g.pick < PICKS);
+            assert(g.cust_row <= CATEGORIES && g.roll_t <= 5);
+            if(g.screen == SCR_CUSTOM)
+                customs++;
             if(g.screen == SCR_TERM && !cl_game_busy(&g))
                 assert(g.slot < cl_slots(&g.world, &g.play, g.sel));
             if(g.screen == SCR_RAIN)
@@ -55,6 +59,7 @@ int main(int argc, char** argv)
                 cases++;
         }
     }
-    printf("fuzz: %u runs ok (%u rain frames, %u wins by luck)\n", runs, rains, wins);
+    printf("fuzz: %u runs ok (%u rain frames, %u custom-screen frames, %u wins by luck)\n",
+           runs, rains, customs, wins);
     return 0;
 }

@@ -6,10 +6,34 @@ touched. Launch it from **THE GAMER → GAME SLOT**.
 
 ## Opening
 
-The game opens on a terminal that types "Wake up, Operator." and "A white
-rabbit waits.", then the words break apart into falling rain and the
-CyberLab title lands out of it. Any button skips to the menu. The name is
-one constant, `CL_INTRO_NAME` in `cl_ui.c`.
+The game opens on a terminal that types a short boot log, letter by
+letter with a block cursor: "Terminal online", "Authenticating login",
+"...Successful", "1 New Message:", "Follow the white rabbit...". Then
+falling-character rain wipes the words away and uncovers a large CyberLab
+title in their place, and the menu appears. Any button skips straight to
+the menu.
+
+## Start menu
+
+```
+$ start
+Difficulty:
+   Cyber Noob
+Category:
+   Mixed
+```
+
+- **Left/Right** moves between Difficulty and Category. The chosen value
+  has a wide, shallow chevron above and below it that fades in and out.
+- **Up/Down** rolls the value like a slot-machine reel: the old word
+  slides out and thins away while the next one slides in.
+- **A** on Difficulty moves to Category. **A** on Category starts a case.
+- **B** asks "Leave? A: Yes  B: No".
+
+Category rolls through Mixed, General Skills, the categories that aren't
+built yet (greyed, with a padlock), and Custom. Custom opens a checklist
+with [x]/[ ] beside each category: A ticks or unticks the highlighted one,
+A on Start begins, B goes back.
 
 ## Playing
 
@@ -17,7 +41,8 @@ The screen is a bare terminal. An unknown contact types out your brief and
 sometimes nudges you. You build commands with the buttons, no typing:
 
 - **Up/Down** changes the highlighted part of the command. The choices
-  before and after it show above and below, like a reel.
+  before and after it show above and below, and the reel rolls one place
+  each press, the same way as the menu values.
 - **Left/Right** moves between the parts, for example `cat` then the file.
 - **A** runs the command. A also skips typing that's still printing.
 - **Hold A** shows help for the command: what it does and its format.
@@ -43,8 +68,9 @@ the rain (original art in `rabbit_art.h`).
 
 ## Categories and levels
 
-The home screen lists the picoCTF-style categories. Only **General
-Skills** is built so far. The others show as "soon".
+The menu's Category field lists the picoCTF-style categories. Only
+**General Skills** is built so far, so Mixed and Custom play General
+Skills cases for now. The others show greyed out with a padlock.
 
 | Level | New commands (from kits) | Boxes | Contact |
 | --- | --- | --- | --- |
@@ -96,6 +122,6 @@ idf.py -B build/slot -D IDF_TARGET=esp32c5 build
 ```
 
 Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
-GAME SLOT → LOAD NEW BIN**. Exit from the home screen. In the standalone
+GAME SLOT → LOAD NEW BIN**. Leave from the start menu with B, then A. In the standalone
 Game Slot, exit shows a closed screen: press A to reopen CyberLab or power
 off and on to boot POOM.

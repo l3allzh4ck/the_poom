@@ -6,6 +6,7 @@
 enum
 {
     CATEGORIES = 5,
+    PICKS      = CATEGORIES + 2, // Mixed, the categories, Custom
     RAIN_COLS  = 32,
     RAIN_ROWS  = 11,
     LANDERS    = 170,
@@ -15,8 +16,8 @@ enum
 typedef enum
 {
     SCR_INTRO,
-    SCR_HOME,
-    SCR_LEVEL,
+    SCR_MENU,
+    SCR_CUSTOM,
     SCR_TERM,
     SCR_HELP,
     SCR_RAIN,
@@ -44,7 +45,7 @@ typedef struct
     ClDrop drop[RAIN_COLS];
     ClLander land[LANDERS];
     uint8_t nland, frame, invert_at, done_at;
-    bool draining, win, intro;
+    bool draining, win;
     ClLine row[8]; // banner on row 2, info row 4, contact rows 6-7
 } ClRain;
 
@@ -53,7 +54,14 @@ typedef struct
     ClWorld world;
     ClPlay play;
     uint32_t rng;
-    uint8_t screen, back_screen, menu, category, level;
+    uint8_t screen, back_screen;
+    // menu: field 0 difficulty, 1 category; pick indexes Mixed..Custom
+    uint8_t field, level, pick, cust_row, cust_mask;
+    const char* note; // short message on the bottom row of a menu
+    uint32_t note_until;
+    // slot-machine roll of a changed value: what 0/1 menu field, 2 command slot
+    uint8_t roll_t, roll_what, roll_old;
+    int8_t roll_dir;
     // terminal
     ClLine hist[HIST];
     uint8_t nhist;
@@ -66,6 +74,9 @@ typedef struct
     ClRain rain;
     uint8_t wait;
     uint16_t intro;   // intro frame count
+    uint16_t wipe_done;           // intro frame the rain finished wiping
+    uint8_t reveal[RAIN_COLS];    // how far down the rain has wiped each column
+    uint32_t pulse_from;          // frame the chevron pulse restarts from
     uint32_t paw_from; // when the paw print started flashing
     bool paw_pending;
     uint8_t fb[CL_FB];
@@ -83,5 +94,11 @@ void gfx_pixel(uint8_t* fb, int x, int y, bool on);
 void gfx_fill(uint8_t* fb, int x, int y, int w, int h, int mode); // 0,1,2=invert
 void gfx_char(uint8_t* fb, int x, int y, char c, bool on);
 void gfx_text(uint8_t* fb, int x, int y, const char* s);
+bool gfx_glyph(char c, int col, int row); // is this font pixel set?
+bool gfx_dither(int x, int y, unsigned level); // 0..16
+// Text with a dither level (16 = solid), optional grey checker, clipped to
+// x0 <= x < x1 and y0 <= y < y1, drawn white (on) or black.
+void gfx_text_fx(uint8_t* fb, int x, int y, const char* s, unsigned level,
+                 bool grey, int x0, int x1, int y0, int y1, bool on);
 void gfx_tiny(uint8_t* fb, int x, int y, char c, unsigned level);
 char gfx_tiny_random(uint32_t* rng);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Screens: category and level menus, the terminal, help, rain and win.
+// Screens: opening, start menu, the terminal, help, rain and win.
 #include "cl_ui.h"
 #include "rabbit_art.h"
 #include <string.h>
@@ -14,11 +14,29 @@ enum
     AFTER_WIN
 };
 
-// The intro greets the player by this name. Swap it in one place.
-#define CL_INTRO_NAME "Operator"
-
 static const char* const categories[CATEGORIES] = {
     "General Skills", "Cryptography", "Forensics", "Web", "Reversing"};
+
+// What the Category field rolls through.
+static const char* const picks[PICKS] = {"Mixed",     "General Skills", "Cryptography",
+                                         "Forensics", "Web",            "Reversing",
+                                         "Custom"};
+enum
+{
+    PICK_CUSTOM = PICKS - 1,
+    ROLL        = 5 // frames a value takes to roll into place
+};
+
+// Only General Skills has cases so far; the rest show greyed out.
+static bool cat_locked(unsigned c)
+{
+    return c != 0;
+}
+
+static bool pick_locked(unsigned p)
+{
+    return p >= 1 && p <= CATEGORIES && cat_locked(p - 1);
+}
 
 // ------------------------------------------------------------------ text queue
 static void push_hist(ClGame* g, const char* s)
@@ -314,7 +332,7 @@ static void rain_step(ClGame* g)
         if(l->head - l->len <= RAIN_ROWS)
             any = true;
     }
-    if(r->draining && !any && !r->win && !r->intro)
+    if(r->draining && !any && !r->win)
     {
         g->screen = SCR_TERM;
         char line[24];
@@ -332,14 +350,6 @@ static bool rain_landed(const ClRain* r)
 {
     for(unsigned i = 0; i < r->nland; i++)
         if(!r->land[i].landed)
-            return false;
-    return true;
-}
-
-static bool rain_landed_title(const ClRain* r)
-{
-    for(unsigned i = 0; i < r->nland; i++)
-        if(r->land[i].row != 255 && !r->land[i].landed)
             return false;
     return true;
 }
@@ -366,11 +376,33 @@ static bool hits(const Box* b, unsigned n, int x, int y)
     return false;
 }
 
+static Box box[LANDERS + 4]; // static: keeps the task stack small
+
+// The ambient drops, skipping any glyph that would touch a box.
+static void draw_drops(ClGame* g, unsigned nb)
+{
+    const ClRain* r = &g->rain;
+    for(unsigned c = 0; c < RAIN_COLS; c++)
+    {
+        const ClDrop* d = &r->drop[c];
+        if(!d->live)
+            continue;
+        for(int row = 0; row < RAIN_ROWS; row++)
+        {
+            int age = d->head - row;
+            if(age < 0 || age >= d->len)
+                continue;
+            int x = (int)c * 4, y = row * 6;
+            if(!hits(box, nb, x, y))
+                gfx_tiny(g->fb, x, y, d->cell[row], rain_level(age, d->len, d->peak));
+        }
+    }
+}
+
 static void draw_rain(ClGame* g)
 {
     ClRain* r = &g->rain;
     uint8_t* fb = g->fb;
-    static Box box[LANDERS + 4]; // static: keeps the task stack small
     unsigned nb = 0;
     bool inv = r->frame >= r->invert_at &&
                !(r->frame - r->invert_at < 6 && (r->frame - r->invert_at) % 2);
@@ -401,25 +433,11 @@ static void draw_rain(ClGame* g)
                         left |= r->land[i].x == (c - 1) * 6 + 1;
                         right |= r->land[i].x == (c + 1) * 6 + 1;
                     }
-                if(left && right && nb < LANDERS + 4 && !r->win && !r->intro)
+                if(left && right && nb < LANDERS + 4 && !r->win)
                     box[nb++] = (Box){(int16_t)(c * 6 - 1), (int16_t)(row * 8 - 1),
                                       (int16_t)(c * 6 + 5), (int16_t)(row * 8 + 7)};
             }
-    for(unsigned c = 0; c < RAIN_COLS; c++)
-    {
-        const ClDrop* d = &r->drop[c];
-        if(!d->live)
-            continue;
-        for(int row = 0; row < RAIN_ROWS; row++)
-        {
-            int age = d->head - row;
-            if(age < 0 || age >= d->len)
-                continue;
-            int x = (int)c * 4, y = row * 6;
-            if(!hits(box, nb, x, y))
-                gfx_tiny(fb, x, y, d->cell[row], rain_level(age, d->len, d->peak));
-        }
-    }
+    draw_drops(g, nb);
     for(unsigned i = 0; i < r->nland; i++)
     {
         const ClLander* l = &r->land[i];
@@ -456,7 +474,7 @@ static void draw_rain(ClGame* g)
             gfx_char(fb, l->x - 1, l->row * 8, l->ch, !(inv && l->row == 2));
     }
     bool blink = (g->frames / 10) % 2 == 0;
-    if(r->frame >= r->done_at && !r->draining && blink && !r->intro)
+    if(r->frame >= r->done_at && !r->draining && blink)
     {
         if(r->win)
             gfx_fill(fb, TEXT_X + 7 * 6 + 1, 48, 5, 7, 1);
@@ -467,137 +485,204 @@ static void draw_rain(ClGame* g)
 
 
 // ------------------------------------------------------------------ intro
-// A terminal greets you, the words break apart into rain, and the title
-// lands out of it. A skips straight to the menu.
+// A boot log types itself out, then rain wipes the words away and uncovers
+// a large title in their place. Any button skips to the menu.
 enum
 {
-    IN_TYPE1 = 16, // first frame of typing
-    IN_CHAR  = 2,  // frames per typed character
-    IN_HOLD1 = 16,
-    IN_HOLD2 = 26
+    IN_START = 16, // frames of blinking cursor before the first letter
+    IN_ROWS  = 6,
+    IN_Y     = 8,  // top of the first log row
+    TITLE_X  = 17, // "CyberLab" at twice the size: 8 x 12 px, last gap trimmed
+    TITLE_Y  = 22,
+    TITLE_W  = 8 * 12 - 2,
+    TITLE_H  = 14,
+    IN_HOLD  = 30 // frames the title stays after the wipe
 };
 
-static void intro_lines(ClLine a, ClLine b)
+static const char title[] = "CyberLab";
+
+// Each step types text onto a row at a rate (frames per letter), or with no
+// text, waits that many frames with the cursor blinking.
+static const struct
 {
-    cl_copy(a, sizeof(ClLine), "Wake up, ");
-    cl_cat(a, sizeof(ClLine), CL_INTRO_NAME);
-    cl_cat(a, sizeof(ClLine), ".");
-    cl_copy(b, sizeof(ClLine), "A white rabbit waits.");
-}
+    uint8_t row, rate;
+    const char* text;
+} boot[] = {{0, 2, "Terminal online"},
+            {1, 2, "Authenticating login"},
+            {2, 10, "..."},
+            {2, 6, NULL},
+            {2, 2, "Successful"},
+            {2, 18, NULL},
+            {3, 2, "1 New Message:"},
+            {3, 18, NULL},
+            {4, 2, "Follow the white"},
+            {5, 2, "rabbit"},
+            {5, 9, "..."},
+            {5, 30, NULL}};
+enum
+{
+    BOOT_STEPS = sizeof boot / sizeof boot[0]
+};
 
 typedef struct
 {
-    unsigned type2, hold2, dissolve;
-} IntroTimes;
+    ClLine row[IN_ROWS];
+    unsigned crow, ccol;
+    bool cursor;
+} BootView;
 
-static IntroTimes intro_times(void)
+static unsigned boot_length(void)
 {
-    ClLine a, b;
-    intro_lines(a, b);
-    IntroTimes t;
-    t.type2    = IN_TYPE1 + (unsigned)strlen(a) * IN_CHAR + IN_HOLD1;
-    t.hold2    = t.type2 + (unsigned)strlen(b) * IN_CHAR;
-    t.dissolve = t.hold2 + IN_HOLD2;
+    unsigned t = IN_START;
+    for(unsigned i = 0; i < BOOT_STEPS; i++)
+        t += boot[i].text ? (unsigned)strlen(boot[i].text) * boot[i].rate : boot[i].rate;
     return t;
 }
 
-static void start_dissolve(ClGame* g)
+static void boot_view(unsigned f, BootView* v)
 {
-    ClRain* r = &g->rain;
-    memset(r, 0, sizeof *r);
-    r->intro     = true;
-    r->invert_at = 255;
-    ClLine a, b;
-    intro_lines(a, b);
-    cl_copy(r->row[3], sizeof r->row[0], a);
-    cl_copy(r->row[4], sizeof r->row[0], b);
-    // Every letter lets go and falls as a trail of rain.
-    for(unsigned line = 3; line <= 4; line++)
-        for(unsigned c = 0; r->row[line][c] && r->nland < LANDERS; c++)
+    memset(v, 0, sizeof *v);
+    v->cursor = (f / 8) % 2 == 0;
+    if(f < IN_START)
+        return;
+    unsigned t = f - IN_START;
+    for(unsigned i = 0; i < BOOT_STEPS; i++)
+    {
+        char* row = v->row[boot[i].row];
+        size_t have = strlen(row);
+        v->crow     = boot[i].row;
+        v->ccol     = (unsigned)have;
+        if(!boot[i].text)
         {
-            if(r->row[line][c] == ' ')
-                continue;
-            ClLander* l = &r->land[r->nland++];
-            memset(l, 0, sizeof *l);
-            l->x      = (uint8_t)(c * 6 + 1);
-            l->row    = 255; // never lands
-            l->ch     = r->row[line][c];
-            l->origin = (uint8_t)(line * 8 / 6);
-            l->head   = (int8_t)(l->origin - 1);
-            l->len    = (uint8_t)(5 + cl_rand(&g->rng) % 4);
-            l->start  = (uint8_t)(1 + cl_rand(&g->rng) % 16);
-            for(unsigned i = 0; i < RAIN_ROWS; i++)
-                l->cell[i] = gfx_tiny_random(&g->rng);
+            if(t < boot[i].rate)
+            {
+                v->cursor = (t / 6) % 2 == 0;
+                return;
+            }
+            t -= boot[i].rate;
+            continue;
         }
-    for(unsigned c = 0; c < RAIN_COLS; c++)
-        r->drop[c].live = false; // the rain builds up from nothing
-    // Then the title lands out of the rain.
-    cl_copy(r->row[6], sizeof r->row[0], "");
-    add_landers(g, "CyberLab", 3, 34, true, 36);
-    r->done_at = (uint8_t)(last_start(r, 3) + 22);
+        size_t n = strlen(boot[i].text);
+        if(t < n * boot[i].rate)
+        {
+            size_t k = t / boot[i].rate + 1; // letters typed so far
+            if(have + k >= sizeof(ClLine))
+                k = sizeof(ClLine) - 1 - have;
+            memcpy(row + have, boot[i].text, k);
+            row[have + k] = 0;
+            v->ccol       = (unsigned)(have + k);
+            v->cursor     = true; // solid while typing
+            return;
+        }
+        cl_cat(row, sizeof(ClLine), boot[i].text);
+        t -= (unsigned)(n * boot[i].rate);
+    }
+    v->ccol   = (unsigned)strlen(v->row[v->crow]);
+    v->cursor = false;
 }
 
 static void finish_intro(ClGame* g)
 {
-    g->screen     = SCR_HOME;
-    g->menu       = 0;
+    g->screen     = SCR_MENU;
+    g->field      = 0;
     g->blink_from = g->now;
+    g->pulse_from = g->frames;
 }
 
 static void intro_step(ClGame* g)
 {
-    IntroTimes t = intro_times();
-    if(g->intro < 1000)
+    unsigned len = boot_length();
+    if(g->intro < 2000)
         g->intro++;
-    if(g->intro == t.dissolve)
-        start_dissolve(g);
-    if(g->intro > t.dissolve)
+    if(g->intro == len)
     {
-        rain_step(g);
-        if(g->rain.frame >= g->rain.done_at && rain_landed_title(&g->rain))
-            finish_intro(g);
+        // The rain starts with the log still on screen.
+        ClRain* r = &g->rain;
+        memset(r, 0, sizeof *r);
+        r->invert_at = 255;
+        for(unsigned c = 0; c < RAIN_COLS; c++)
+            drop_reset(g, &r->drop[c], true);
+        memset(g->reveal, 0, sizeof g->reveal);
+        g->wipe_done = 0;
     }
+    if(g->intro <= len)
+        return;
+    rain_step(g);
+    bool all = true;
+    for(unsigned c = 0; c < RAIN_COLS; c++)
+    {
+        const ClDrop* d = &g->rain.drop[c];
+        int tip         = (d->head + 1) * 6; // first pixel below the drop's tip
+        if(d->live && tip > g->reveal[c])
+            g->reveal[c] = (uint8_t)(tip > CL_H ? CL_H : tip);
+        if(g->reveal[c] < CL_H)
+            all = false;
+    }
+    if(all && !g->wipe_done)
+        g->wipe_done = g->intro;
+    if(g->wipe_done && g->intro >= g->wipe_done + IN_HOLD)
+        finish_intro(g);
+}
+
+static bool title_pixel(int x, int y)
+{
+    x -= TITLE_X;
+    y -= TITLE_Y;
+    if(x < 0 || y < 0 || x >= TITLE_W || y >= TITLE_H)
+        return false;
+    unsigned ch = (unsigned)x / 12u;
+    return gfx_glyph(title[ch], (x % 12) / 2, y / 2);
 }
 
 static void draw_intro(ClGame* g)
 {
-    IntroTimes t = intro_times();
     uint8_t* fb  = g->fb;
-    ClLine a, b;
-    intro_lines(a, b);
-    if(g->intro > t.dissolve)
+    unsigned len = boot_length();
+    BootView v;
+    boot_view(g->intro < len ? g->intro : len, &v);
+    if(g->intro <= len)
     {
-        draw_rain(g);
-        // Letters that haven't let go yet.
-        for(unsigned i = 0; i < g->rain.nland; i++)
-        {
-            const ClLander* l = &g->rain.land[i];
-            if(l->row == 255 && g->rain.frame < l->start)
-                gfx_char(fb, l->x - 1, l->origin == 4 ? 24 : 32, l->ch, true);
-        }
+        for(unsigned r = 0; r < IN_ROWS; r++)
+            gfx_text(fb, 0, IN_Y + (int)r * 8, v.row[r]);
+        if(v.cursor)
+            gfx_fill(fb, (int)v.ccol * 6, IN_Y + (int)v.crow * 8, 5, 7, 1);
         return;
     }
-    unsigned n1 = g->intro < IN_TYPE1 ? 0 : (g->intro - IN_TYPE1) / IN_CHAR;
-    if(n1 > strlen(a))
-        n1 = (unsigned)strlen(a);
-    unsigned n2 = g->intro < t.type2 ? 0 : (g->intro - t.type2) / IN_CHAR;
-    if(n2 > strlen(b))
-        n2 = (unsigned)strlen(b);
-    char part[24];
-    cl_copy(part, n1 + 1 < sizeof part ? n1 + 1 : sizeof part, a);
-    gfx_text(fb, 0, 24, part);
-    unsigned crow = 3, ccol = n1;
-    if(g->intro >= t.type2)
+    // Rain keeps clear of letters it hasn't reached and of uncovered title.
+    unsigned nb = 0;
+    for(unsigned r = 0; r < IN_ROWS; r++)
+        for(unsigned c = 0; v.row[r][c]; c++)
+        {
+            int x = (int)c * 6, y = IN_Y + (int)r * 8;
+            int lo = g->reveal[x / 4] < g->reveal[(x + 4) / 4] ? g->reveal[x / 4]
+                                                                : g->reveal[(x + 4) / 4];
+            if(v.row[r][c] != ' ' && lo <= y + 6 && nb < LANDERS + 4)
+                box[nb++] = (Box){(int16_t)(x - 1), (int16_t)(y - 1), (int16_t)(x + 5),
+                                  (int16_t)(y + 7)};
+        }
+    for(unsigned c = 0; c < RAIN_COLS && nb < LANDERS + 4; c++)
     {
-        cl_copy(part, n2 + 1 < sizeof part ? n2 + 1 : sizeof part, b);
-        gfx_text(fb, 0, 32, part);
-        crow = 4;
-        ccol = n2;
+        int x = (int)c * 4;
+        if(x + 3 < TITLE_X || x >= TITLE_X + TITLE_W || g->reveal[c] <= TITLE_Y)
+            continue;
+        int bottom = g->reveal[c] < TITLE_Y + TITLE_H ? g->reveal[c] : TITLE_Y + TITLE_H;
+        box[nb++] = (Box){(int16_t)x, TITLE_Y - 1, (int16_t)(x + 3), (int16_t)bottom};
     }
-    bool typing_now = (g->intro >= IN_TYPE1 && n1 < strlen(a)) ||
-                      (g->intro >= t.type2 && n2 < strlen(b));
-    if(typing_now || (g->intro / 10) % 2 == 0)
-        gfx_fill(fb, (int)ccol * 6, (int)crow * 8, 5, 7, 1);
+    draw_drops(g, nb);
+    // What's left of the log sits below the wipe; the title shows above it.
+    for(unsigned r = 0; r < IN_ROWS; r++)
+        for(unsigned c = 0; v.row[r][c]; c++)
+            for(int col = 0; col < 5; col++)
+                for(int row = 0; row < 7; row++)
+                {
+                    int x = (int)c * 6 + col, y = IN_Y + (int)r * 8 + row;
+                    if(gfx_glyph(v.row[r][c], col, row) && y >= g->reveal[x / 4])
+                        gfx_pixel(fb, x, y, true);
+                }
+    for(int y = TITLE_Y; y < TITLE_Y + TITLE_H; y++)
+        for(int x = TITLE_X; x < TITLE_X + TITLE_W; x++)
+            if(y < g->reveal[x / 4] && title_pixel(x, y))
+                gfx_pixel(fb, x, y, true);
 }
 
 // ------------------------------------------------------------------ running
@@ -656,8 +741,9 @@ static void run(ClGame* g)
 void cl_game_init(ClGame* g, uint32_t seed)
 {
     memset(g, 0, sizeof *g);
-    g->rng    = seed ? seed : 0xC0FFEEu;
-    g->screen = SCR_INTRO;
+    g->rng       = seed ? seed : 0xC0FFEEu;
+    g->screen    = SCR_INTRO;
+    g->cust_mask = 1; // General Skills ticked
 }
 
 bool cl_game_busy(const ClGame* g)
@@ -666,7 +752,30 @@ bool cl_game_busy(const ClGame* g)
         return true;
     if(g->screen == SCR_WIN)
         return !rain_landed(&g->rain) || g->rain.frame < g->rain.done_at;
-    return g->screen == SCR_RAIN || typing(g) || g->after != AFTER_NONE;
+    return g->screen == SCR_RAIN || typing(g) || g->after != AFTER_NONE || g->roll_t;
+}
+
+static void start_roll(ClGame* g, unsigned what, unsigned old, int dir)
+{
+    g->roll_what = (uint8_t)what;
+    g->roll_old  = (uint8_t)old;
+    g->roll_dir  = (int8_t)dir;
+    g->roll_t    = 1;
+}
+
+static void note(ClGame* g, const char* s)
+{
+    g->note       = s;
+    g->note_until = g->now + 1500;
+}
+
+static void to_menu(ClGame* g)
+{
+    g->screen     = SCR_MENU;
+    g->quit_ask   = false;
+    g->roll_t     = 0;
+    g->blink_from = g->now;
+    g->pulse_from = g->frames;
 }
 
 static void cycle(ClGame* g, int dir)
@@ -677,6 +786,7 @@ static void cycle(ClGame* g, int dir)
         n = MAX_OPTIONS;
     if(n < 2)
         return;
+    start_roll(g, 2, g->sel[g->slot], dir);
     g->sel[g->slot] = (uint8_t)((g->sel[g->slot] + n + (unsigned)dir) % n);
     for(unsigned s = g->slot + 1u; s < MAX_SLOTS; s++)
         g->sel[s] = 0;
@@ -684,6 +794,7 @@ static void cycle(ClGame* g, int dir)
 
 static bool term_key(ClGame* g, ClKey key)
 {
+    g->roll_t = 0;
     if(g->paused)
     {
         g->paused = false;
@@ -702,7 +813,7 @@ static bool term_key(ClGame* g, ClKey key)
     {
         g->quit_ask = false;
         if(key == CK_A)
-            g->screen = SCR_LEVEL;
+            to_menu(g);
         return true;
     }
     unsigned slots = cl_slots(&g->world, &g->play, g->sel);
@@ -750,6 +861,84 @@ static bool term_key(ClGame* g, ClKey key)
     return true;
 }
 
+// The start menu: Left/Right pick a field, Up/Down roll its value,
+// A starts from the last field, B asks before leaving CyberLab.
+static bool menu_key(ClGame* g, ClKey key)
+{
+    if(g->quit_ask)
+    {
+        g->quit_ask = false;
+        return key != CK_A && key != CK_HOLD_A;
+    }
+    int dir = key == CK_DOWN ? 1 : key == CK_UP ? -1 : 0;
+    if(dir && g->field == 0)
+    {
+        unsigned old = g->level;
+        g->level     = (uint8_t)((g->level + LEVELS + dir) % LEVELS);
+        start_roll(g, 0, old, dir);
+    }
+    else if(dir)
+    {
+        unsigned old = g->pick;
+        g->pick      = (uint8_t)((g->pick + PICKS + dir) % PICKS);
+        start_roll(g, 1, old, dir);
+    }
+    else if(key == CK_LEFT && g->field)
+        g->field--;
+    else if(key == CK_RIGHT && g->field < 1)
+        g->field++;
+    else if(key == CK_A || key == CK_HOLD_A)
+    {
+        if(g->field == 0)
+            g->field = 1;
+        else if(g->pick == PICK_CUSTOM)
+        {
+            g->screen   = SCR_CUSTOM;
+            g->cust_row = 0;
+            g->note     = NULL;
+        }
+        else if(pick_locked(g->pick))
+            note(g, "Coming soon");
+        else
+            new_case(g);
+    }
+    else if(key == CK_B)
+        g->quit_ask = true;
+    if(!dir)
+        g->roll_t = 0;
+    g->blink_from = g->now;
+    g->pulse_from = g->frames;
+    return true;
+}
+
+// Custom: tick the categories to mix, then Start. B goes back.
+static bool custom_key(ClGame* g, ClKey key)
+{
+    unsigned rows = CATEGORIES + 1; // the categories, then Start
+    if(key == CK_UP)
+        g->cust_row = (uint8_t)((g->cust_row + rows - 1) % rows);
+    else if(key == CK_DOWN)
+        g->cust_row = (uint8_t)((g->cust_row + 1) % rows);
+    else if(key == CK_A || key == CK_HOLD_A)
+    {
+        if(g->cust_row == CATEGORIES)
+        {
+            if(g->cust_mask)
+                new_case(g);
+            else
+                note(g, "Tick one first");
+        }
+        else if(cat_locked(g->cust_row))
+            note(g, "Coming soon");
+        else
+            g->cust_mask ^= (uint8_t)(1u << g->cust_row);
+    }
+    else if(key == CK_B || key == CK_LEFT)
+        to_menu(g);
+    g->blink_from = g->now;
+    return true;
+}
+
 bool cl_game_key(ClGame* g, ClKey key)
 {
     switch(g->screen)
@@ -758,39 +947,10 @@ bool cl_game_key(ClGame* g, ClKey key)
             (void)key; // any button skips; no prompt on screen
             finish_intro(g);
             return true;
-        case SCR_HOME:
-            if(key == CK_UP)
-                g->menu = (uint8_t)((g->menu + CATEGORIES) % (CATEGORIES + 1));
-            else if(key == CK_DOWN)
-                g->menu = (uint8_t)((g->menu + 1) % (CATEGORIES + 1));
-            else if(key == CK_A || key == CK_RIGHT)
-            {
-                if(g->menu == CATEGORIES)
-                    return false;
-                if(g->menu == 0)
-                {
-                    g->category = 0;
-                    g->screen   = SCR_LEVEL;
-                    g->menu     = g->level;
-                }
-            }
-            return true;
-        case SCR_LEVEL:
-            if(key == CK_UP)
-                g->menu = (uint8_t)((g->menu + LEVELS - 1) % LEVELS);
-            else if(key == CK_DOWN)
-                g->menu = (uint8_t)((g->menu + 1) % LEVELS);
-            else if(key == CK_B || key == CK_LEFT)
-            {
-                g->screen = SCR_HOME;
-                g->menu   = g->category;
-            }
-            else if(key == CK_A || key == CK_RIGHT)
-            {
-                g->level = g->menu;
-                new_case(g);
-            }
-            return true;
+        case SCR_MENU:
+            return menu_key(g, key);
+        case SCR_CUSTOM:
+            return custom_key(g, key);
         case SCR_HELP:
             g->screen = g->back_screen;
             return true;
@@ -822,10 +982,7 @@ bool cl_game_key(ClGame* g, ClKey key)
             if(key == CK_A)
                 new_case(g);
             else if(key == CK_B)
-            {
-                g->screen = SCR_HOME;
-                g->menu   = 0;
-            }
+                to_menu(g);
             return true;
         default:
             return term_key(g, key);
@@ -843,6 +1000,8 @@ void cl_game_tick(ClGame* g, uint32_t ms)
         g->last_frame += FRAME_MS;
         g->frames++;
         steps++;
+        if(g->roll_t && ++g->roll_t > ROLL)
+            g->roll_t = 0;
         if(g->screen == SCR_INTRO)
             intro_step(g);
         else if(g->screen == SCR_RAIN || g->screen == SCR_WIN)
@@ -877,42 +1036,143 @@ static void cursor(uint8_t* fb, int col, int row)
     gfx_fill(fb, col * 6, row * 8, 5, 7, 1);
 }
 
+// How far a rolling value has moved, out of 16, for each roll frame.
+static const uint8_t ease[ROLL + 1] = {0, 2, 6, 10, 14, 16};
+
+// Chevrons fade out and back in now and then, rather than blinking hard.
+static unsigned pulse_level(const ClGame* g)
+{
+    static const uint8_t pulse[26] = {16, 16, 16, 16, 16, 16, 16, 16, 16,
+                                      16, 16, 16, 16, 16, 16, 16, 16, 16,
+                                      12, 8,  5,  2,  2,  5,  8,  12};
+    return pulse[(g->frames - g->pulse_from) % 26u];
+}
+
+static void dither_line(uint8_t* fb, int x0, int y0, int x1, int y1, unsigned level)
+{
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1, dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    int n  = dx > dy ? dx : dy;
+    if(!n)
+        n = 1;
+    for(int i = 0; i <= n; i++)
+    {
+        int x = x0 + ((x1 - x0) * i * 2 + n) / (2 * n);
+        int y = y0 + ((y1 - y0) * i * 2 + n) / (2 * n);
+        if(gfx_dither(x, y, level))
+            gfx_pixel(fb, x, y, true);
+    }
+}
+
+// A wide, shallow peak above the value and a matching dip below it.
+static void chevrons(uint8_t* fb, int x, int y, unsigned len, unsigned level)
+{
+    int x0 = x - 3, x1 = x + (int)len * 6 + 1, xm = (x0 + x1) / 2;
+    int flat = (x1 - x0) / 4 > 4 ? (x1 - x0) / 4 : 4;
+    int t = y - 4, b = y + 8;
+    dither_line(fb, x0, t + 2, xm - flat, t, level);
+    dither_line(fb, xm - flat, t, xm + flat, t, level);
+    dither_line(fb, xm + flat, t, x1, t + 2, level);
+    dither_line(fb, x0, b, xm - flat, b + 2, level);
+    dither_line(fb, xm - flat, b + 2, xm + flat, b + 2, level);
+    dither_line(fb, xm + flat, b + 2, x1, b, level);
+}
+
+// A small padlock beside anything that isn't ready yet.
+static void padlock(uint8_t* fb, int x, int y, unsigned level, int y0, int y1)
+{
+    static const uint8_t rows[7] = {0x0E, 0x11, 0x11, 0x1F, 0x1B, 0x1F, 0x1F};
+    for(int r = 0; r < 7; r++)
+        for(int c = 0; c < 5; c++)
+            if(rows[r] >> (4 - c) & 1u && y + r >= y0 && y + r < y1 &&
+               gfx_dither(x + c, y + r, level))
+                gfx_pixel(fb, x + c, y + r, true);
+}
+
+enum
+{
+    MENU_VX = 18 // where the values sit, under their labels
+};
+
+static void menu_value(uint8_t* fb, int y, const char* word, bool locked, unsigned level, int dy)
+{
+    // Clipped to the space between the chevrons, so a rolling word slides
+    // out of sight rather than over the label.
+    gfx_text_fx(fb, MENU_VX, y + dy, word, level, locked, 0, CL_W, y - 1, y + 8, true);
+    if(locked)
+        padlock(fb, MENU_VX + (int)strlen(word) * 6 + 3, y + dy, level, y - 1, y + 8);
+}
+
+static const char* field_word(unsigned field, unsigned v)
+{
+    return field ? picks[v] : cl_level_name(v);
+}
+
+static bool note_on(const ClGame* g)
+{
+    return g->note && (int32_t)(g->note_until - g->now) > 0;
+}
+
 static void draw_menu(ClGame* g)
 {
     uint8_t* fb = g->fb;
-    gfx_text(fb, 0, 0, "CyberLab");
+    static const int vy[2] = {21, 45};
+    gfx_text(fb, 0, 0, "$ start");
     if(blink_on(g))
         cursor(fb, 8, 0);
-    if(g->screen == SCR_HOME)
+    gfx_text(fb, 0, 9, "Difficulty:");
+    gfx_text(fb, 0, 33, "Category:");
+    for(unsigned f = 0; f < 2; f++)
     {
-        for(unsigned i = 0; i < CATEGORIES; i++)
+        unsigned v   = f ? g->pick : g->level;
+        bool locked  = f && pick_locked(v);
+        if(g->roll_t && g->roll_what == f)
         {
-            char row[24];
-            cl_copy(row, sizeof row, g->menu == i ? "> " : "  ");
-            cl_cat(row, sizeof row, categories[i]);
-            if(i)
-            {
-                while(strlen(row) < 17)
-                    cl_cat(row, sizeof row, " ");
-                cl_cat(row, sizeof row, "Soon");
-            }
-            gfx_text(fb, 0, (int)(2 + i) * 8, row);
+            // Slot-machine roll: the old word slides away as it thins out,
+            // the new one slides in as it fills.
+            unsigned e = ease[g->roll_t];
+            int d      = (int)(9 * e / 16);
+            int dir    = g->roll_dir;
+            menu_value(fb, vy[f], field_word(f, g->roll_old), f && pick_locked(g->roll_old),
+                       16 - e, -dir * d);
+            menu_value(fb, vy[f], field_word(f, v), locked, e, dir * (9 - d));
         }
-        gfx_text(fb, 0, 56, g->menu == CATEGORIES ? "> Exit" : "  Exit");
-        return;
+        else
+            menu_value(fb, vy[f], field_word(f, v), locked, 16, 0);
     }
-    gfx_text(fb, 0, 8, categories[g->category]);
-    for(unsigned i = 0; i < LEVELS; i++)
+    unsigned v = g->field ? g->pick : g->level;
+    bool rolling = g->roll_t && g->roll_what == g->field;
+    chevrons(fb, MENU_VX, vy[g->field], (unsigned)strlen(field_word(g->field, v)),
+             rolling ? 16 : pulse_level(g));
+    if(g->quit_ask)
+        gfx_text(fb, 0, 56, "Leave? A: Yes  B: No");
+    else if(note_on(g))
+        gfx_text(fb, 0, 56, g->note);
+}
+
+static void draw_custom(ClGame* g)
+{
+    uint8_t* fb = g->fb;
+    gfx_text(fb, 0, 0, "$ start --custom");
+    if(blink_on(g))
+        cursor(fb, 17, 0);
+    for(unsigned i = 0; i <= CATEGORIES; i++)
     {
+        int y = 8 + (int)i * 8;
+        if(i == g->cust_row)
+            gfx_text(fb, 0, y, ">");
+        if(i == CATEGORIES)
+        {
+            gfx_text(fb, 6, y, "Start");
+            continue;
+        }
         char row[24];
-        cl_copy(row, sizeof row, g->menu == i ? "> " : "  ");
-        cl_cat(row, sizeof row, cl_level_name(i));
-        gfx_text(fb, 0, (int)(3 + i) * 8, row);
+        cl_copy(row, sizeof row, g->cust_mask >> i & 1u ? "[x] " : "[ ] ");
+        cl_cat(row, sizeof row, categories[i]);
+        gfx_text_fx(fb, 6, y, row, 16, cat_locked(i), 0, CL_W, 0, CL_H, true);
+        if(cat_locked(i))
+            padlock(fb, CL_W - 6, y, 16, 0, CL_H);
     }
-    static const char* const about[LEVELS] = {
-        "2 boxes, step by step", "Kits, gentle nudges", "3 boxes, few hints",
-        "No hints at all"};
-    gfx_text(fb, 0, 56, about[g->menu]);
+    gfx_text(fb, 0, 56, note_on(g) ? g->note : "A: Toggle  B: Back");
 }
 
 typedef struct
@@ -1016,18 +1276,44 @@ static void draw_term(ClGame* g)
     unsigned off = end + 1 > CL_COLS ? end + 1 - CL_COLS : 0;
     if(off > p.start[g->slot])
         off = p.start[g->slot];
-    for(unsigned c = off; c < len && c - off < CL_COLS; c++)
-        gfx_char(fb, (int)(c - off) * 6, 48, p.text[c], true);
-    // The chosen slot is inverted.
-    int sx = (int)(p.start[g->slot] - off) * 6;
-    gfx_fill(fb, sx - 1, 48, p.len[g->slot] * 6 + 1, 8, 2);
-    if(len - off < CL_COLS && blink_on(g))
-        cursor(fb, (int)(len - off) + 1, 6);
-    // Neighbouring choices above and below, like a reel.
     const char* l[MAX_OPTIONS];
     unsigned n = cl_options(&g->world, &g->play, g->sel, g->slot, l, MAX_OPTIONS);
     if(n > MAX_OPTIONS)
         n = MAX_OPTIONS;
+    bool rolling = g->roll_t && g->roll_what == 2 && n > 1;
+    unsigned s0 = p.start[g->slot], s1 = s0 + p.len[g->slot];
+    for(unsigned c = off; c < len && c - off < CL_COLS; c++)
+        if(!rolling || c < s0 || c >= s1)
+            gfx_char(fb, (int)(c - off) * 6, 48, p.text[c], true);
+    // The chosen slot is inverted.
+    int sx = (int)(s0 - off) * 6, bw = p.len[g->slot] * 6 + 1;
+    gfx_fill(fb, sx - 1, 48, bw, 8, rolling ? 1 : 2);
+    if(len - off < CL_COLS && blink_on(g))
+        cursor(fb, (int)(len - off) + 1, 6);
+    if(rolling)
+    {
+        // Slot-machine roll: the reel slides one place, words thinning out
+        // as they leave the window and filling in as they arrive.
+        int dir = g->roll_dir, d = (int)(8 * ease[g->roll_t] / 16);
+        for(int j = -2; j <= 2; j++)
+        {
+            if(n == 2 && j != 0 && j != dir)
+                continue; // two choices: just the pair, no repeats
+            int pos = j * 8 - dir * d, apos = pos < 0 ? -pos : pos;
+            if(apos >= 16)
+                continue;
+            const char* t = l[(unsigned)((int)g->roll_old + (int)n * 4 + j) % n];
+            if(!*t)
+                t = "_";
+            unsigned lev = apos <= 8 ? 16u : (unsigned)(16 - apos) * 2u;
+            int y = 48 + pos;
+            gfx_text_fx(fb, sx, y, t, lev, false, 0, CL_W, 40, 48, true);
+            gfx_text_fx(fb, sx, y, t, 16, false, sx - 1, sx - 1 + bw, 48, 56, false);
+            gfx_text_fx(fb, sx, y, t, lev, false, 0, CL_W, 56, 64, true);
+        }
+        return;
+    }
+    // Neighbouring choices above and below, like a reel.
     if(n > 1)
     {
         unsigned cur = g->sel[g->slot];
@@ -1096,9 +1382,11 @@ void cl_game_draw(ClGame* g)
         case SCR_INTRO:
             draw_intro(g);
             break;
-        case SCR_HOME:
-        case SCR_LEVEL:
+        case SCR_MENU:
             draw_menu(g);
+            break;
+        case SCR_CUSTOM:
+            draw_custom(g);
             break;
         case SCR_HELP:
             draw_help(g);
