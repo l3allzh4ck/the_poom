@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Screens: category and level menus, the terminal, help, rain and win.
 #include "cl_ui.h"
+#include "rabbit_art.h"
 #include <string.h>
 
 enum
@@ -116,7 +117,12 @@ static void drop_reset(ClGame* g, ClDrop* d, bool first)
         d->cell[i] = gfx_tiny_random(&g->rng);
 }
 
-static void add_landers(ClGame* g, const char* text, unsigned row, unsigned from, bool shuffled)
+static void add_landers(ClGame* g,
+                        const char* text,
+                        unsigned row,
+                        unsigned from,
+                        bool shuffled,
+                        unsigned x0)
 {
     ClRain* r  = &g->rain;
     unsigned n = (unsigned)strlen(text);
@@ -127,7 +133,7 @@ static void add_landers(ClGame* g, const char* text, unsigned row, unsigned from
             continue;
         ClLander* l = &r->land[r->nland++];
         memset(l, 0, sizeof *l);
-        l->x   = (uint8_t)(c * 6 + 1);
+        l->x   = (uint8_t)(x0 + c * 6 + 1);
         l->row = (uint8_t)row;
         l->ch  = text[c];
         l->len = (uint8_t)(5 + cl_rand(&g->rng) % 4);
@@ -171,18 +177,88 @@ static void start_rain(ClGame* g, unsigned unlock)
     unsigned n = cl_after_unlock(&g->world, &g->play, l, 2);
     for(unsigned i = 0; i < n; i++)
         cl_copy(r->row[6 + i], sizeof r->row[0], l[i]);
-    add_landers(g, r->row[2], 2, 12, true);
+    add_landers(g, r->row[2], 2, 12, true, 0);
     r->invert_at = (uint8_t)(last_start(r, 2) + 10);
     unsigned t   = r->invert_at + 8u;
-    add_landers(g, r->row[4], 4, t, false);
+    add_landers(g, r->row[4], 4, t, false, 0);
     t = last_start(r, 4) + 6u;
     for(unsigned i = 0; i < n; i++)
     {
-        add_landers(g, r->row[6 + i], 6 + i, t, false);
+        add_landers(g, r->row[6 + i], 6 + i, t, false, 0);
         t = last_start(r, 6 + i) + 4u;
     }
     r->done_at = (uint8_t)(t + 10 < 250 ? t + 10 : 250);
     g->screen  = SCR_RAIN;
+}
+
+enum
+{
+    ART_X  = 4, // rabbit position, on the rain grid
+    ART_Y  = 4,
+    TEXT_X = 68
+};
+
+static bool art_pixel(int x, int y)
+{
+    x -= ART_X;
+    y -= ART_Y;
+    if(x < 0 || y < 0 || x >= RABBIT_W || y >= RABBIT_H)
+        return false;
+    return rabbit_art[y][x >> 3] >> (7 - (x & 7)) & 1u;
+}
+
+static bool art_cell(unsigned col, unsigned row)
+{
+    for(int y = 0; y < 6; y++)
+        for(int x = 0; x < 4; x++)
+            if(art_pixel((int)col * 4 + x, (int)row * 6 + y))
+                return true;
+    return false;
+}
+
+// The win screen: rain paints the rabbit patch by patch, then the words land.
+static void start_win(ClGame* g)
+{
+    ClRain* r = &g->rain;
+    memset(r, 0, sizeof *r);
+    r->win       = true;
+    r->invert_at = 255;
+    for(unsigned c = 0; c < RAIN_COLS; c++)
+        drop_reset(g, &r->drop[c], true);
+    unsigned last = 0;
+    for(unsigned row = 0; row < RAIN_ROWS; row++)
+        for(unsigned col = 0; col < RAIN_COLS && r->nland < LANDERS; col++)
+        {
+            if(!art_cell(col, row))
+                continue;
+            ClLander* l = &r->land[r->nland++];
+            memset(l, 0, sizeof *l);
+            l->art  = true;
+            l->x    = (uint8_t)(col * 4);
+            l->row  = (uint8_t)row;
+            l->len  = (uint8_t)(5 + cl_rand(&g->rng) % 4);
+            l->head = -1;
+            // Fills from the feet up, a little ragged.
+            l->start = (uint8_t)(6 + (RAIN_ROWS - row) * 3 + cl_rand(&g->rng) % 6);
+            for(unsigned i = 0; i < RAIN_ROWS; i++)
+                l->cell[i] = gfx_tiny_random(&g->rng);
+            if(l->start + row > last)
+                last = l->start + row;
+        }
+    static const struct
+    {
+        uint8_t row;
+        const char* text;
+    } words[] = {{1, "case"}, {2, "complete"}, {5, "A: next"}, {6, "B: home"}};
+    unsigned t = last + 6;
+    for(unsigned i = 0; i < 4; i++)
+    {
+        cl_copy(r->row[words[i].row], sizeof r->row[0], words[i].text);
+        add_landers(g, words[i].text, words[i].row, t, false, TEXT_X);
+        t = last_start(r, words[i].row) + 3u;
+    }
+    r->done_at = (uint8_t)(t + 10 < 250 ? t + 10 : 250);
+    g->screen  = SCR_WIN;
 }
 
 static void rain_step(ClGame* g)
@@ -225,12 +301,12 @@ static void rain_step(ClGame* g)
             l->head++;
         if(cl_rand(&g->rng) % 14 == 0)
             l->cell[cl_rand(&g->rng) % RAIN_ROWS] = gfx_tiny_random(&g->rng);
-        if(!l->landed && l->head * 6 + 4 >= l->row * 8)
+        if(!l->landed && (l->art ? l->head >= l->row : l->head * 6 + 4 >= l->row * 8))
             l->landed = true;
         if(l->head - l->len <= RAIN_ROWS)
             any = true;
     }
-    if(r->draining && !any)
+    if(r->draining && !any && !r->win)
     {
         g->screen = SCR_TERM;
         char line[24];
@@ -262,7 +338,7 @@ static unsigned rain_level(int age, unsigned len, unsigned peak)
 
 typedef struct
 {
-    int x0, y0, x1, y1;
+    int16_t x0, y0, x1, y1;
 } Box;
 
 static bool hits(const Box* b, unsigned n, int x, int y)
@@ -287,8 +363,14 @@ static void draw_rain(ClGame* g)
     for(unsigned i = 0; i < r->nland; i++)
     {
         const ClLander* l = &r->land[i];
-        if(l->landed && !(inv && l->row == 2))
-            box[nb++] = (Box){l->x - 2, l->row * 8 - 1, l->x + 4, l->row * 8 + 7};
+        if(!l->landed || (inv && l->row == 2))
+            continue;
+        if(l->art)
+            box[nb++] = (Box){l->x, (int16_t)(l->row * 6), (int16_t)(l->x + 3),
+                              (int16_t)(l->row * 6 + 5)};
+        else
+            box[nb++] = (Box){(int16_t)(l->x - 2), (int16_t)(l->row * 8 - 1),
+                              (int16_t)(l->x + 4), (int16_t)(l->row * 8 + 7)};
     }
     // Fill word gaps once both neighbours have landed.
     for(unsigned row = 4; row < 8; row++)
@@ -303,8 +385,9 @@ static void draw_rain(ClGame* g)
                         left |= r->land[i].x == (c - 1) * 6 + 1;
                         right |= r->land[i].x == (c + 1) * 6 + 1;
                     }
-                if(left && right && nb < LANDERS + 4)
-                    box[nb++] = (Box){(int)c * 6 - 1, (int)row * 8 - 1, (int)c * 6 + 5, (int)row * 8 + 7};
+                if(left && right && nb < LANDERS + 4 && !r->win)
+                    box[nb++] = (Box){(int16_t)(c * 6 - 1), (int16_t)(row * 8 - 1),
+                                      (int16_t)(c * 6 + 5), (int16_t)(row * 8 + 7)};
             }
     for(unsigned c = 0; c < RAIN_COLS; c++)
     {
@@ -329,7 +412,7 @@ static void draw_rain(ClGame* g)
         for(int row = 0; row < RAIN_ROWS; row++)
         {
             int age = l->head - row;
-            if(age < 0 || age >= l->len)
+            if(age < 0 || age >= l->len || (l->art && row >= l->row))
                 continue;
             int y = row * 6;
             if(!hits(box, nb, l->x, y))
@@ -344,11 +427,26 @@ static void draw_rain(ClGame* g)
     for(unsigned i = 0; i < r->nland; i++)
     {
         const ClLander* l = &r->land[i];
-        if(l->landed)
+        if(!l->landed)
+            continue;
+        if(l->art)
+        {
+            for(int y = l->row * 6; y < l->row * 6 + 6; y++)
+                for(int x = l->x; x < l->x + 4; x++)
+                    if(art_pixel(x, y))
+                        gfx_pixel(fb, x, y, true);
+        }
+        else
             gfx_char(fb, l->x - 1, l->row * 8, l->ch, !(inv && l->row == 2));
     }
-    if(r->frame >= r->done_at && !r->draining && (g->frames / 10) % 2 == 0)
-        gfx_fill(fb, CL_W - 6, 56, 5, 7, 1);
+    bool blink = (g->frames / 10) % 2 == 0;
+    if(r->frame >= r->done_at && !r->draining && blink)
+    {
+        if(r->win)
+            gfx_fill(fb, TEXT_X + 7 * 6 + 1, 48, 5, 7, 1);
+        else
+            gfx_fill(fb, CL_W - 6, 56, 5, 7, 1);
+    }
 }
 
 // ------------------------------------------------------------------ running
@@ -408,6 +506,8 @@ void cl_game_init(ClGame* g, uint32_t seed)
 
 bool cl_game_busy(const ClGame* g)
 {
+    if(g->screen == SCR_WIN)
+        return !rain_landed(&g->rain) || g->rain.frame < g->rain.done_at;
     return g->screen == SCR_RAIN || typing(g) || g->after != AFTER_NONE;
 }
 
@@ -549,9 +649,12 @@ bool cl_game_key(ClGame* g, ClKey key)
             }
             return true;
         case SCR_WIN:
-            if(typing(g))
+            if(!rain_landed(&g->rain) || g->rain.frame < g->rain.done_at)
             {
-                finish_page(g);
+                for(unsigned i = 0; i < g->rain.nland; i++)
+                    g->rain.land[i].landed = true;
+                if(g->rain.frame < g->rain.done_at)
+                    g->rain.frame = g->rain.done_at;
                 return true;
             }
             if(key == CK_A)
@@ -578,7 +681,7 @@ void cl_game_tick(ClGame* g, uint32_t ms)
         g->last_frame += FRAME_MS;
         g->frames++;
         steps++;
-        if(g->screen == SCR_RAIN)
+        if(g->screen == SCR_RAIN || g->screen == SCR_WIN)
             rain_step(g);
         else if(typing(g))
             type_step(g, TYPE_RATE);
@@ -592,28 +695,7 @@ void cl_game_tick(ClGame* g, uint32_t ms)
         {
             g->after = AFTER_NONE;
             g->wait  = 0;
-            g->screen = SCR_WIN;
-            g->nhist  = 0;
-            char stats[24], num[8];
-            unsigned boxes = 0;
-            for(unsigned b = 0; b < 8; b++)
-                boxes += g->play.visited >> b & 1u;
-            cl_num(num, sizeof num, boxes, 1);
-            cl_copy(stats, sizeof stats, "  ");
-            cl_cat(stats, sizeof stats, num);
-            cl_cat(stats, sizeof stats, boxes == 1 ? " box  " : " boxes  ");
-            cl_num(num, sizeof num, g->play.commands, 1);
-            cl_cat(stats, sizeof stats, num);
-            cl_cat(stats, sizeof stats, " cmds");
-            queue(g, "");
-            queue(g, "");
-            queue(g, "  connection closed");
-            queue(g, "");
-            queue(g, "  case complete");
-            queue(g, stats);
-            queue(g, "");
-            queue(g, "  A next case B home");
-            g->page = 0;
+            start_win(g);
         }
     }
     if(ms - g->last_frame > 1000)
@@ -814,13 +896,11 @@ void cl_game_draw(ClGame* g)
             draw_help(g);
             break;
         case SCR_RAIN:
+        case SCR_WIN:
             draw_rain(g);
             break;
-        case SCR_WIN:
         case SCR_TERM:
             draw_term(g);
-            if(g->screen == SCR_WIN && !typing(g) && blink_on(g))
-                cursor(g->fb, 20, 7);
             break;
     }
 }

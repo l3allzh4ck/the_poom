@@ -25,8 +25,10 @@ Reading a `.kit` file unlocks a new command, with the falling-character
 rain. Commands from easier levels are ready from the start. Each level's
 own commands come from kits you find along the way.
 
-You win by finding the target file and decoding or reading it. Later
-levels let you find the target before you have the tool to read it.
+You win by finding the target file and decoding or reading it: its
+contents are the "flag". Later levels let you find the target before you
+have the tool to read it. The win screen then paints a white rabbit out of
+the rain (original art in `rabbit_art.h`).
 
 ## Categories and levels
 

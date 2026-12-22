@@ -8,7 +8,7 @@ enum
     CATEGORIES = 5,
     RAIN_COLS  = 32,
     RAIN_ROWS  = 11,
-    LANDERS    = 84,
+    LANDERS    = 170,
     QUEUE      = 40
 };
 
@@ -35,7 +35,7 @@ typedef struct
     uint8_t x, row, start, len;
     int8_t head;
     char ch, cell[RAIN_ROWS];
-    bool landed;
+    bool landed, art; // art: paints a 4x6 patch of the rabbit
 } ClLander;
 
 typedef struct
@@ -43,7 +43,7 @@ typedef struct
     ClDrop drop[RAIN_COLS];
     ClLander land[LANDERS];
     uint8_t nland, frame, invert_at, done_at;
-    bool draining;
+    bool draining, win;
     ClLine row[8]; // banner on row 2, info row 4, contact rows 6-7
 } ClRain;
 
