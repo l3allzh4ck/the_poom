@@ -1,80 +1,60 @@
 // SPDX-License-Identifier: MIT
-// Host-only preview. Uses the same eight text rows and keys as the handheld.
-#include "../notebook.h"
+// Host preview: type one key per line and see the 128x64 screen as text.
+// w/s up/down, a/d left/right, x = A, h = hold A, b = B, q quits.
+#include "../cl_ui.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
+
+static ClGame g;
+static uint32_t ms = 1000;
+
+static void show(void)
+{
+    cl_game_draw(&g);
+    for(int y = 0; y < CL_H; y += 2)
+    {
+        for(int x = 0; x < CL_W; x++)
+        {
+            int top = g.fb[(y >> 3) * CL_W + x] >> (y & 7) & 1;
+            int bot = g.fb[((y + 1) >> 3) * CL_W + x] >> ((y + 1) & 7) & 1;
+            fputs(top && bot ? "\xe2\x96\x88" : top ? "\xe2\x96\x80" : bot ? "\xe2\x96\x84" : " ", stdout);
+        }
+        putchar('\n');
+    }
+    puts("----");
+}
 
 int main(int argc, char** argv)
 {
-    Notebook ui = {.seed = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 0) : 1};
-    if(argc > 1 && !replay_case(&ui, argv[1]))
+    cl_game_init(&g, argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 0) : 1);
+    char line[16];
+    show();
+    while(fgets(line, sizeof line, stdin))
     {
-        char level, tail;
-        unsigned mask, seed;
-        if(sscanf(argv[1], "%c-%2x-%8x%c", &level, &mask, &seed, &tail) == 3)
-        {
-            if(!mask || mask > ALL_SKILLS ||
-               (level != 'N' && level != 'B' && level != 'I'))
-                return 2;
-            ui.now      = (uint32_t)time(NULL);
-            ui.seed     = seed;
-            ui.practice = mask;
-            press(&ui, ACCEPT);
-            ui.categories       = 1;
-            ui.enabled[GENERAL] = mask;
-            press(&ui, ACCEPT);
-            if(level != 'N')
-                press(&ui, DOWN);
-            if(level == 'I')
-                press(&ui, DOWN);
-            press(&ui, ACCEPT);
-        }
-    }
-    for(;;)
-    {
-        render(&ui);
-        puts("+---------------------+");
-        for(unsigned i = 0; i < 8; ++i)
-            printf("|%-21s|\n", ui.lines[i]);
-        puts("+---------------------+");
-        printf("w/s move, a select, b back, h help, j/l pages, q quit > ");
-        fflush(stdout);
-        char line[32];
-        if(!fgets(line, sizeof line, stdin))
-            break;
-        Key key;
+        ClKey k;
         switch(line[0])
         {
-            case 'w':
-                key = UP;
-                break;
-            case 's':
-                key = DOWN;
-                break;
-            case 'a':
-                key = ACCEPT;
-                break;
-            case 'b':
-                key = BACK;
-                break;
-            case 'h':
-                key = HOLD_A;
-                break;
-            case 'j':
-                key = PREV;
-                break;
-            case 'l':
-                key = NEXT;
-                break;
-            case 'q':
-                return 0;
-            default:
-                continue;
+            case 'w': k = CK_UP; break;
+            case 's': k = CK_DOWN; break;
+            case 'a': k = CK_LEFT; break;
+            case 'd': k = CK_RIGHT; break;
+            case 'x': k = CK_A; break;
+            case 'h': k = CK_HOLD_A; break;
+            case 'b': k = CK_B; break;
+            case 'q': return 0;
+            default: continue;
         }
-        ui.now = (uint32_t)time(NULL);
-        if(!press(&ui, key))
-            break;
+        if(!cl_game_key(&g, k))
+            return 0;
+        // Let typing and rain run until the screen waits for you.
+        for(unsigned i = 0; i < 400 && cl_game_busy(&g) && !g.paused; i++)
+        {
+            ms += 50;
+            cl_game_tick(&g, ms);
+        }
+        ms += 50;
+        cl_game_tick(&g, ms);
+        show();
     }
     return 0;
 }

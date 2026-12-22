@@ -1,131 +1,88 @@
-# CyberLab v0.6.0
+# CyberLab: terminal edition
 
-Launch via **THE GAMER → GAME SLOT**. Up and Down move through menus.
-A selects. B returns except on Home, where it does nothing. Hold A on a command or log entry for the glossary.
-Use Left and Right to turn pages. From the notebook, B offers to discard
-the case. On the success screen, A starts another case and B returns home.
-In a result, A returns to the file list and B steps back to the last
-command or option. In a folder, B goes up one level. At the root, B opens
-the notebook. Select Notebook below Parent folder to keep your place.
-B or the first notebook option resumes that folder. Use Exit mission
-to leave from there.
-No progress is written to POOM settings or the SD card.
+A fictional, offline Red Team training game for the POOM. Everything you
+"hack" is made up and lives in memory: no real network, box or radio is
+touched. Launch it from **THE GAMER → GAME SLOT**.
 
-## Choose a case
+## Playing
 
-Select a team, then use Up/Down to highlight a category. A toggles it.
-Right opens its skills. Toggle with A and return with B. At least one
-visible category and one skill per category stay enabled. Continue opens
-difficulty selection. Filters last until you leave the game.
+The screen is a bare terminal. An unknown contact types out your brief and
+sometimes nudges you. You build commands with the buttons, no typing:
 
-Cases pick one enabled category per run. General Skills retains the
-original terminal practice options. Forensics covers hidden files, binary
-inspection and timelines. For the original Blue investigation, select
-only Forensics and only Timelines. Cryptography includes Base64, Caesar
-shifts and hash comparisons. Reverse Engineering links text from a
-fictional app to its likely purpose. Web cases use different evidence on
-each team. Binary Exploitation is Red only.
+- **Up/Down** changes the highlighted part of the command. The choices
+  before and after it show above and below, like a reel.
+- **Left/Right** moves between the parts, for example `cat` then the file.
+- **A** runs the command. A also skips typing that's still printing.
+- **Hold A** shows help for the command: what it does and its format.
+- **B** clears the highlighted part, then steps left. On the first part
+  it asks whether to leave the case.
 
-In a story, choose with Up/Down and A. Incorrect choices explain the
-mistake and allow a retry. Some stories return after terminal play.
-In story-only cases, B from the flag opens the notebook for review.
+Files and folders only become choices after `ls` has shown them, and
+hidden ones need `ls -a`. Paths you've been told about become `cd`
+choices too, like `cd /srv/ops`.
 
-## Terminal cases
+Reading a `.kit` file unlocks a new command, with the falling-character
+rain. Commands from easier levels are ready from the start. Each level's
+own commands come from kits you find along the way.
 
-Select a file or folder with A, then choose any collected command.
-Each row shows the command and target. A trailing ~ shortens a long filename on screen only. The bottom line previews the command. Press A to run it or choose an
-option. Hold A for help. Try selecting start.txt and choosing cat.
-Selecting a folder and running cd enters it. Running ls lists its contents
-without changing folders. Select This folder to list the current location.
+You win by finding the target file and decoding or reading it. Later
+levels let you find the target before you have the tool to read it.
 
-- **Cyber Noob** has two trail steps. A small left arrow marks the
-  suggested command. If it is off screen, the banner points to it.
-- **Beginner** has three steps and no suggestion arrows. On both guided
-  levels ls -a is a separate command once collected, grep supplies the
-  log tag and the flag fills automatically.
-- **Intermediate** has four steps. Choose a grep word and, after finding
-  all.kit, choose between plain ls and -a. The first three Intermediate
-  terminal cases in a session include extra error tips. On Submit flag,
-  use Up/Down to select each finding and A to confirm. B edits the
-  previous half. Check the order in the brief before submitting.
+## Categories and levels
 
-- **Advanced** has five steps and extra decoy folders. There are no hints,
-  suggestion arrows or error tips. Build both flag halves from Findings.
-  For grep words and command options, Up/Down cycles through characters,
-  Right adds a character, Left deletes one, A runs and B goes back.
-  Leave the option blank for ordinary ls. Use -a for hidden files after
-  collecting the kit and -d for base64.
+The home screen lists the picoCTF-style categories. Only **General
+Skills** is built so far. The others show as "soon".
 
-Start with ls, cd and cat. Read start.txt, follow the folder note and
-use cat on a .kit file to collect a tool. Press A to dismiss the NEW TOOL
-card. Some kits can be collected early. A new case clears the inventory.
-If you find a locked file first, return after acquiring its tool. Use
-ls -a to list hidden entries after unlocking the option. On noisy logs,
-use grep with the tag named by the note. Up/Down scrolls long output.
+| Level | New commands (from kits) | Boxes | Contact |
+| --- | --- | --- | --- |
+| Cyber Noob | ls, cd, cat, pwd at start, ssh from a kit | 2 | says the next step |
+| Beginner | ls -a, grep, strings, exiftool, unzip, echo | 2 | nudges when stuck |
+| Intermediate | ls -la, pipes, base64 -d, git, curl -I, nc | 3 | vague hints |
+| Advanced | sudo -l / sudo, gcc and ./program, wget | 3-4 | brief only |
 
-Findings opens the newest instruction. Up/Down cycles through earlier
-notes, filtered pointers and recovered pairs. Rereading a clue leaves
-its original position intact. Listings and dead ends stay out of the log.
- An exclamation mark marks an expired
-number. With split clues enabled, a clue can supply a pair before the final
-step. Otherwise the last file supplies both halves. Each new case is
-replayed using the simulation handlers before play. All data is fictional.
+## Code layout
 
-## Blue Team
+- `cl.h`, `cl_world.c`: the case generator (boxes, folders, clues, kits).
+- `cl_cmd.c`: the simulated shell: command slots, choices and output.
+- `cl_text.c`: the contact's brief, nudges and sign-off.
+- `cl_ui.h`, `cl_ui.c`, `cl_gfx.c`: screens, typing, rain and drawing.
+- `poom_cyberlab.c`: device glue: buttons in, frames out.
 
-Pin three entries in chronological order. Open a pinned entry and press
-A again to remove it. Submit shows the timeline. Choose the affected
-host with Up/Down and press A to submit. Intermediate uses four hosts and hides the account on AUDIT.
-Advanced uses five hosts and only AUTH shows the account. Match ACL and AUDIT to the login using host and time.
+The game files are plain C11 with no device headers, so all of it runs in
+the host tests below. A new category can add its own generator and
+commands beside `cl_world.c` and `cl_cmd.c`.
 
-## Host preview and regression tests
+## Host tests
 
-From this directory, with a C11 compiler available, run
+From this directory, with a C compiler:
 
 ```sh
-cc -std=c11 -Wall -Wextra -Werror lab.c notebook.c cases.c glossary.c red.c red_ui.c tests/play.c -o /tmp/cyberlab
-/tmp/cyberlab RB01-FFFF-12345678
-cc -std=c11 -Wall -Wextra -Werror lab.c notebook.c cases.c glossary.c red.c red_ui.c tests/test_lab.c -o /tmp/test_lab
-/tmp/test_lab
-cc -std=c11 -Wall -Wextra -Werror lab.c notebook.c cases.c glossary.c red.c red_ui.c tests/test_red.c -o /tmp/test_red
-/tmp/test_red
-cc -std=c11 -Wall -Wextra -Werror lab.c notebook.c cases.c glossary.c red.c red_ui.c tests/test_guide.c -o /tmp/test_guide
-/tmp/test_guide
-cc -std=c11 -Wall -Wextra -Werror lab.c notebook.c cases.c glossary.c red.c red_ui.c tests/test_cases.c -o /tmp/test_cases
-/tmp/test_cases
+F=../../modules/poom_arduboy_display/poom_arduboy_font5x7.c
+SRC="cl_world.c cl_cmd.c cl_text.c cl_ui.c cl_gfx.c $F"
+FLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined"
+cc $FLAGS $SRC tests/walk.c tests/test_engine.c -o /tmp/cl_engine && /tmp/cl_engine
+cc $FLAGS $SRC tests/walk.c tests/test_ui.c -o /tmp/cl_ui && /tmp/cl_ui 250
+cc $FLAGS $SRC tests/test_fuzz.c -o /tmp/cl_fuzz && /tmp/cl_fuzz 400
 ```
 
-The preview accepts one button per line. Use w/s to move, a to select, b
-to go back, h for help, j/l to page and q to quit. Pass a numeric seed to start from
-the main menu or pass either team’s case ID to reproduce its brief and world
-on the same release. The first two characters encode team (R/B) and
-difficulty (N/B/I/A). Two hexadecimal digits encode category ticks.
-The next four encode skill ticks, low bits first in category order
-(5, 3, 3, 1, 2, 2 bits). The final eight encode the seed. Session history, including
-the Intermediate tips counter, is separate from the generated world.
-The tests exercise 10,000 seeds for each team and difficulty, including
-incorrect answers, case replay and reset. No host program links into
-firmware. They exercise the notebook and game rules without device drivers.
+- `test_engine` solves 3,000 cases per level with a walkthrough bot.
+  `/tmp/cl_engine LEVEL SEED` prints one solve step by step.
+- `test_ui` plays whole cases through the button handler only.
+- `test_fuzz` mashes random buttons and checks nothing breaks.
+
+`tests/play.c` is a text preview: one key per line (w/s/a/d, x for A,
+h for hold A, b for B, q to quit), and it prints the screen.
 
 ## Game Slot build
 
-Use ESP-IDF 6.1 from the standalone directory. Build in a separate directory
-from the full POOM project.
+Use ESP-IDF 6.1 from the standalone directory, in its own build folder:
 
 ```sh
 cd standalone
 idf.py -B build/slot -D IDF_TARGET=esp32c5 build
 ```
 
-Copy only `build/slot/cyberlab.bin` to the SD card. Select **THE GAMER →
-GAME SLOT → LOAD NEW BIN**. This replaces the previous game in ota_1.
-Do not install the main POOM image, partition table or bootloader as a game.
-Exit releases CyberLab and publishes poom/menu/resume. In a build
-integrated with POOM this resumes its menu. In the standalone Game Slot
-the base launcher is a separate image. Exit shows a closed screen without
-restarting. Press A to reopen CyberLab or power off and on to boot POOM.
-The one-shot bootloader already selects ota_0 for the next power-on.
-The game does not initialize POOM settings.
-
-For first-launch issues capture serial output starting before selection.
-Look for the reset reason and CyberLab startup, notebook and exit messages.
+Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
+GAME SLOT → LOAD NEW BIN**. Exit from the home screen. In the standalone
+Game Slot, exit shows a closed screen: press A to reopen CyberLab or power
+off and on to boot POOM.
