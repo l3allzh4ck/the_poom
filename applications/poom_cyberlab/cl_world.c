@@ -160,19 +160,19 @@ typedef struct
 static const Theme themes[] = {
     {"Halcyon Freight",
      "manifest",
-     {"dock 3, crate 12", "spare rotor parts", "ship: Grey Petrel"}},
+     {"Dock 3, crate 12", "Spare rotor parts", "Ship: Grey Petrel"}},
     {"Orrin Labs",
      "formula",
-     {"batch 7, vat 2", "blue glaze, no lead", "kiln at 1240 C"}},
+     {"Batch 7, vat 2", "Blue glaze, no lead", "Kiln at 1240 C"}},
     {"Vantor Grain",
      "ledger",
-     {"silo 4: 4120 t", "barley, grade B", "buyer: Coastline"}},
+     {"Silo 4: 4120 t", "Barley, grade B", "Buyer: Coastline"}},
     {"Kestrel Air",
      "roster",
-     {"crew B, gate 9", "night run to Nolan", "plane: KX-204"}},
+     {"Crew B, gate 9", "Night run to Nolan", "Plane: KX-204"}},
     {"Brightwell Toys",
      "blueprint",
-     {"robot cat, mk 2", "launch: spring", "price: 39.95"}},
+     {"Robot cat, Mk 2", "Launch: spring", "Price: 39.95"}},
 };
 enum
 {
@@ -180,14 +180,14 @@ enum
 };
 
 static const char* const fillers[][3] = {
-    {"todo.txt", "fix the printer", "order more tea"},
-    {"readme.txt", "nothing to see", "here, honestly"},
-    {"lunch.txt", "fri: pizza", "mon: soup"},
-    {"old.txt", "archived.", "ignore this."},
-    {"draft.txt", "dear team,", "(unfinished)"},
-    {"rota.txt", "mon: Pat", "tue: Sam"},
-    {"wifi.txt", "guest wifi is", "down again"},
-    {"notes.txt", "meeting moved", "to thursday"},
+    {"todo.txt", "Fix the printer.", "Order more tea."},
+    {"readme.txt", "Nothing to see", "here, honestly."},
+    {"lunch.txt", "Fri: pizza", "Mon: soup"},
+    {"old.txt", "Archived.", "Ignore this."},
+    {"draft.txt", "Dear team,", "(unfinished)"},
+    {"rota.txt", "Mon: Pat", "Tue: Sam"},
+    {"wifi.txt", "Guest wifi is", "down again."},
+    {"notes.txt", "Meeting moved", "to Thursday."},
 };
 static const char* const words[] = {"ROUTE", "DRIFT", "EMBER",
                                     "PIVOT", "QUILL", "NOVA"};
@@ -563,11 +563,11 @@ static void point(Gen* g, ClPay* p, unsigned next)
         p->dir = t->parent;
         p->box = t->box;
         cl_copy(p->path, sizeof p->path, path);
-        say2(p, "the ", themes[w->theme].target);
+        say2(p, "The ", themes[w->theme].target);
         say2(p, "is on ", w->box[t->box].host);
         say(p, path);
         if(w->target_unlock != NONE)
-            say2(p, "you'll need ", cl_unlock_name(w->target_unlock));
+            say2(p, "You'll need ", cl_unlock_name(w->target_unlock));
         return;
     }
     const ClStep* s = &w->step[next];
@@ -578,8 +578,8 @@ static void point(Gen* g, ClPay* p, unsigned next)
         p->box = s->box;
         cl_copy(p->path, sizeof p->path, path);
     }
-    static const char* const lead[] = {"next stop:", "moved it to",
-                                       "look in"};
+    static const char* const lead[] = {"Next stop:", "Moved it to",
+                                       "Look in"};
     switch(s->kind)
     {
         case S_NOTE:
@@ -588,72 +588,72 @@ static void point(Gen* g, ClPay* p, unsigned next)
             say(p, path);
             break;
         case S_HIDDEN:
-            say(p, "look in");
+            say(p, "Look in");
             say(p, path);
-            say(p, "it's a hidden file");
+            say(p, "It's a hidden file.");
             break;
         case S_LOG:
-            say(p, "check the log in");
+            say(p, "Check the log in");
             say(p, path);
-            say2(p, "lines tagged ", w->res[s->res].label);
+            say2(p, "Lines tagged ", w->res[s->res].label);
             grant(p, G_RES, s->res);
             break;
         case S_BIN:
-            say(p, "a dump sits in");
+            say(p, "A dump sits in");
             say(p, path);
             break;
         case S_IMG:
-            say(p, "a photo in");
+            say(p, "A photo in");
             say(p, path);
-            say(p, "has a note on it");
+            say(p, "has a note on it.");
             break;
         case S_ZIP:
-            say(p, "zipped it up in");
+            say(p, "Zipped it up in");
             say(p, path);
             break;
         case S_NEWEST:
-            say(p, "reports are in");
+            say(p, "Reports are in");
             say(p, path);
-            say(p, "newest one counts");
+            say(p, "Newest one counts.");
             break;
         case S_HUGE:
-            say(p, "firmware dump in");
+            say(p, "Firmware dump in");
             say(p, path);
-            say2(p, "grep it for ", w->res[s->res].label);
+            say2(p, "Grep it for ", w->res[s->res].label);
             grant(p, G_RES, s->res);
             break;
         case S_B64:
-            say(p, "encoded note in");
+            say(p, "Encoded note in");
             say(p, path);
             break;
         case S_GIT:
-            say(p, "a repo in");
+            say(p, "A repo in");
             say(p, path);
-            say(p, "check its branches");
+            say(p, "Check its branches.");
             break;
         case S_SUDO:
-            say(p, "root keeps it in");
+            say(p, "Root keeps it in");
             say(p, path);
-            say(p, "maybe sudo helps");
+            say(p, "Maybe sudo helps.");
             break;
         case S_VAR:
-            say(p, "next path is in");
+            say(p, "Next path is in");
             say(p, w->res[s->res].label);
             grant(p, G_RES, s->res);
             break;
         case S_CURL:
-            say(p, "intranet server:");
+            say(p, "Intranet server:");
             say(p, w->res[s->res].label);
-            say(p, "read its headers");
+            say(p, "Read its headers.");
             grant(p, G_RES, s->res);
             break;
         case S_NC:
-            say(p, "a service runs at");
+            say(p, "A service runs at");
             say(p, w->res[s->res].label);
             grant(p, G_RES, s->res);
             break;
         case S_WGET:
-            say(p, "grab this file:");
+            say(p, "Grab this file:");
             say(p, w->res[s->res].label);
             grant(p, G_RES, s->res);
             break;
@@ -836,7 +836,7 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
                     cl_cat(nm, sizeof nm, ".txt");
                     unsigned r = add_node(g, box, dir, N_TEXT, nm);
                     w->node[r].day = (uint8_t)(3 + k * 2);
-                    text(&w->node[r], "old figures.", "nothing new.", NULL);
+                    text(&w->node[r], "Old figures.", "Nothing new.", NULL);
                     if(k == newest)
                     {
                         w->node[r].day = 27;
@@ -859,7 +859,7 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
                 unsigned repo = add_node(g, box, dir, N_DIR, "wiki");
                 w->node[repo].flags |= NF_REPO;
                 unsigned rd = add_node(g, box, repo, N_TEXT, "README");
-                text(&w->node[rd], "team wiki.", "be nice.", NULL);
+                text(&w->node[rd], "Team wiki.", "Be nice.", NULL);
                 unsigned gd = add_node(g, box, repo, N_DIR, ".git");
                 (void)gd;
                 s->node = (uint8_t)add_node(g, box, repo, N_TEXT, "notes.txt");
@@ -1033,10 +1033,10 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
                 say2(p, w->res[s->res].label, ": see below");
                 break;
             case S_GIT:
-                say(p, "dev branch notes:");
+                say(p, "Dev branch notes:");
                 break;
             case S_SUDO:
-                say(p, "root only. thanks.");
+                say(p, "Root only. Thanks.");
                 break;
             default:
                 break;

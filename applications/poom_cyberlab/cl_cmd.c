@@ -18,34 +18,34 @@ static const char* const unlock_names[UNLOCKS] = {
     "strings", "exiftool", "unzip", "echo", "ls -la", "pipe |", "base64",
     "git",   "curl",  "nc",     "sudo",   "gcc",  "wget"};
 static const char* const unlock_info[UNLOCKS] = {
-    "lists files",          "changes folder",      "prints a file",
-    "shows where you are",  "logs into a box",     "shows hidden files",
-    "finds lines in files", "reads text in binary", "reads photo metadata",
-    "opens zip archives",   "prints text, vars",   "shows dates, owners",
-    "feeds one cmd to next", "decodes base64",     "reads repo history",
-    "reads web headers",    "talks to a service",  "runs as root",
-    "compiles C code",      "downloads a file"};
+    "Lists files",          "Changes folder",      "Prints a file",
+    "Shows where you are",  "Logs into a box",     "Shows hidden files",
+    "Finds lines in files", "Reads text in binary", "Reads photo metadata",
+    "Opens zip archives",   "Prints text, vars",   "Shows dates, owners",
+    "Feeds one cmd to next", "Decodes base64",     "Reads repo history",
+    "Reads web headers",    "Talks to a service",  "Runs as root",
+    "Compiles C code",      "Downloads a file"};
 
 static const char* const help[CMDS][4] = {
-    {"ls [OPTION]", "lists files here.", "-a adds hidden ones", "e.g. ls -a"},
-    {"cd DIR", "moves into a folder.", ".. up, ~ home, / top", "e.g. cd logs"},
-    {"cat FILE", "prints a text file.", "add | to pipe it on", "e.g. cat memo.txt"},
-    {"pwd", "prints the folder", "you are in now.", "e.g. pwd"},
-    {"ssh -p PORT USER@BOX", "logs into another", "box you have a", "login for."},
-    {"exit", "closes this ssh", "session and goes", "back a box."},
-    {"grep WORD FILE", "prints only the", "lines with WORD.", "e.g. grep ROUTE x"},
-    {"strings FILE", "prints readable text", "hidden in a binary.", "e.g. strings a.bin"},
-    {"exiftool FILE", "prints a photo's", "metadata, like its", "comment field."},
-    {"unzip FILE", "extracts a zip into", "this folder.", "e.g. unzip old.zip"},
-    {"echo TEXT", "prints text or a", "variable like $HOME", "e.g. echo $USER"},
-    {"base64 -d FILE", "decodes base64 text.", "also: cat F | base64", "-d after a pipe"},
-    {"git SUBCOMMAND", "status log show diff", "branch, checkout B", "run inside a repo"},
-    {"curl -I URL", "asks a web server", "for its headers", "only."},
-    {"nc HOST PORT", "connects to a raw", "service and prints", "what it says."},
-    {"sudo -l / sudo CMD", "-l lists what you", "may run as root.", "e.g. sudo cat F"},
-    {"gcc FILE.c -o NAME", "compiles C source", "into a program.", "run it with ./NAME"},
-    {"./PROGRAM FILE", "runs a program in", "this folder.", "e.g. ./decoder x"},
-    {"wget URL", "downloads a file", "into this folder.", "e.g. wget http://x"}};
+    {"ls [OPTION]", "Lists files here.", "-a adds hidden ones.", "E.g. ls -a"},
+    {"cd DIR", "Moves into a folder.", ".. up, ~ home, / top", "E.g. cd logs"},
+    {"cat FILE", "Prints a text file.", "Add | to pipe it on.", "E.g. cat memo.txt"},
+    {"pwd", "Prints the folder", "you are in now.", "E.g. pwd"},
+    {"ssh -p PORT USER@BOX", "Logs into another", "box you have a", "login for."},
+    {"exit", "Closes this ssh", "session and goes", "back a box."},
+    {"grep WORD FILE", "Prints only the", "lines with WORD.", "E.g. grep ROUTE x"},
+    {"strings FILE", "Prints readable text", "hidden in a binary.", "E.g. strings a.bin"},
+    {"exiftool FILE", "Prints a photo's", "metadata, like its", "comment field."},
+    {"unzip FILE", "Extracts a zip into", "this folder.", "E.g. unzip old.zip"},
+    {"echo TEXT", "Prints text or a", "variable like $HOME", "E.g. echo $USER"},
+    {"base64 -d FILE", "Decodes base64 text.", "Also: cat F | base64", "-d after a pipe"},
+    {"git SUBCOMMAND", "status log show diff", "branch, checkout B", "Run inside a repo."},
+    {"curl -I URL", "Asks a web server", "for its headers", "only."},
+    {"nc HOST PORT", "Connects to a raw", "service and prints", "what it says."},
+    {"sudo -l / sudo CMD", "-l lists what you", "may run as root.", "E.g. sudo cat F"},
+    {"gcc FILE.c -o NAME", "Compiles C source", "into a program.", "Run it with ./NAME"},
+    {"./PROGRAM FILE", "Runs a program in", "this folder.", "E.g. ./decoder x"},
+    {"wget URL", "Downloads a file", "into this folder.", "E.g. wget http://x"}};
 
 const char* cl_help(unsigned cmd, unsigned line)
 {
@@ -61,8 +61,8 @@ const char* cl_unlock_info(unsigned u)
 }
 const char* cl_level_name(unsigned level)
 {
-    static const char* const n[LEVELS] = {"cyber noob", "beginner",
-                                          "intermediate", "advanced"};
+    static const char* const n[LEVELS] = {"Cyber Noob", "Beginner",
+                                          "Intermediate", "Advanced"};
     return level < LEVELS ? n[level] : "";
 }
 
@@ -554,7 +554,7 @@ static void cat_file(ClWorld* w, ClPlay* p, Out* o, unsigned i, bool root)
     if((n->flags & NF_ROOT) && !root)
     {
         put2(o, "cat: ", n->name);
-        put(o, "permission denied");
+        put(o, "Permission denied");
         return;
     }
     switch(n->kind)
@@ -570,10 +570,10 @@ static void cat_file(ClWorld* w, ClPlay* p, Out* o, unsigned i, bool root)
         case N_KIT:
             if(has(p, n->arg))
             {
-                put(o, "already unpacked.");
+                put(o, "Already unpacked.");
                 return;
             }
-            put(o, "unpacking...");
+            put(o, "Unpacking...");
             p->unlocks |= 1u << n->arg;
             p->new_unlock = n->arg;
             return;
@@ -582,7 +582,7 @@ static void cat_file(ClWorld* w, ClPlay* p, Out* o, unsigned i, bool root)
             put(o, noise[1]);
             put(o, noise[2]);
             put(o, "...240 more lines");
-            put(o, "too long. grep it.");
+            put(o, "Too long. grep it.");
             return;
         case N_B64:
         {
@@ -604,14 +604,14 @@ static void cat_file(ClWorld* w, ClPlay* p, Out* o, unsigned i, bool root)
             return;
         case N_ZIP:
             put(o, "PK..binary archive");
-            put(o, "try unzip");
+            put(o, "Try unzip.");
             return;
         case N_DIR:
             put2(o, "cat: is a folder: ", n->name);
             return;
         default:
             put(o, "^?ELF@@#x!%~^..");
-            put(o, "unreadable binary");
+            put(o, "Unreadable binary");
             return;
     }
 }
@@ -695,7 +695,7 @@ static void strings_file(ClWorld* w,
             put(o, "GCC: (GNU) 12.2");
             put(o, ".text .data .bss");
             put(o, "...812 more lines");
-            put(o, "too long. pipe it");
+            put(o, "Too long. Pipe it");
             put(o, "into grep.");
             return;
         }
@@ -720,7 +720,7 @@ static void strings_file(ClWorld* w,
         cat_file(w, p, o, i, false);
         return;
     }
-    put(o, "(nothing readable)");
+    put(o, "(Nothing readable)");
 }
 
 static void move_here(ClWorld* w, ClPlay* p, unsigned node)
@@ -756,7 +756,7 @@ unsigned cl_run(ClWorld* w,
         if(id == NONE && !optional)
         {
             put2(&o, labels[cmd < CMDS ? cmd : 0], ": nothing to pick.");
-            put(&o, cmd == C_CD || cmd == C_CAT ? "try ls first." : "hold A for help.");
+            put(&o, cmd == C_CD || cmd == C_CAT ? "Try ls first." : "Hold A for help.");
             return o.n;
         }
     }
@@ -798,7 +798,7 @@ unsigned cl_run(ClWorld* w,
                 else if(w->node[a].kind == N_LOG || w->node[a].kind == N_TEXT)
                     grep_file(w, p, &o, a, word);
                 else
-                    put(&o, "binary file matches");
+                    put(&o, "Binary file matches");
             }
             else
             {
@@ -814,15 +814,15 @@ unsigned cl_run(ClWorld* w,
             p->box         = (uint8_t)a;
             p->cwd[a]      = w->box[a].home;
             p->visited    |= (uint8_t)(1u << a);
-            put2(&o, "connected to ", w->box[a].host);
-            put2(&o, "welcome, ", w->box[a].user);
+            put2(&o, "Connected to ", w->box[a].host);
+            put2(&o, "Welcome, ", w->box[a].user);
             break;
         case C_EXIT:
             if(p->depth)
             {
                 p->box = p->stack[--p->depth];
-                put(&o, "connection closed.");
-                put2(&o, "back on ", w->box[p->box].host);
+                put(&o, "Connection closed.");
+                put2(&o, "Back on ", w->box[p->box].host);
             }
             break;
         case C_GREP:
@@ -871,7 +871,7 @@ unsigned cl_run(ClWorld* w,
                     got++;
                 }
             if(!got)
-                put(&o, "nothing new inside");
+                put(&o, "Nothing new inside");
             break;
         }
         case C_ECHO:
@@ -942,7 +942,7 @@ unsigned cl_run(ClWorld* w,
                     if(r->pay != NONE)
                     {
                         put(&o, "commit a1f3e2");
-                        put(&o, "deleted lines:");
+                        put(&o, "Deleted lines:");
                         reveal(w, p, &o, r->pay);
                     }
                     else if(r->on_dev)
@@ -971,7 +971,7 @@ unsigned cl_run(ClWorld* w,
                 {
                     unsigned b = id_at(w, p, sel, 2);
                     r->on_dev  = b == BR_DEV;
-                    put2(&o, "switched to ", r->on_dev ? "dev" : "main");
+                    put2(&o, "Switched to ", r->on_dev ? "dev" : "main");
                     break;
                 }
             }
@@ -984,14 +984,14 @@ unsigned cl_run(ClWorld* w,
             reveal(w, p, &o, w->res[a].pay);
             break;
         case C_NC:
-            put(&o, "connected.");
+            put(&o, "Connected.");
             reveal(w, p, &o, w->res[a].pay);
-            put(&o, "closed.");
+            put(&o, "Closed.");
             break;
         case C_SUDO:
             if(a == SUDO_L)
             {
-                put(&o, "you may run:");
+                put(&o, "You may run:");
                 put(&o, "(root) /bin/cat");
                 p->sudo_known = true;
             }
@@ -1007,7 +1007,7 @@ unsigned cl_run(ClWorld* w,
                 break;
             }
             move_here(w, p, n->arg);
-            put2(&o, "built ./", w->node[n->arg].name);
+            put2(&o, "Built ./", w->node[n->arg].name);
             break;
         }
         case C_RUN:
@@ -1019,7 +1019,7 @@ unsigned cl_run(ClWorld* w,
                 put(&o, ".enc file");
                 break;
             }
-            put(&o, "decoding...");
+            put(&o, "Decoding...");
             reveal(w, p, &o, w->node[f].pay);
             break;
         }
@@ -1030,7 +1030,7 @@ unsigned cl_run(ClWorld* w,
                 break;
             move_here(w, p, node);
             put(&o, "200 OK");
-            put2(&o, "saved: ", w->node[node].name);
+            put2(&o, "Saved: ", w->node[node].name);
             break;
         }
         default:

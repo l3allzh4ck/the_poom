@@ -15,7 +15,7 @@ enum
 };
 
 static const char* const categories[CATEGORIES] = {
-    "general skills", "cryptography", "forensics", "web", "reversing"};
+    "General Skills", "Cryptography", "Forensics", "Web", "Reversing"};
 
 // ------------------------------------------------------------------ text queue
 static void push_hist(ClGame* g, const char* s)
@@ -162,9 +162,9 @@ static void start_rain(ClGame* g, unsigned unlock)
     for(unsigned c = 0; c < RAIN_COLS; c++)
         drop_reset(g, &r->drop[c], true);
     char banner[24];
-    const char* kind = unlock == U_LSA || unlock == U_LSLA ? "NEW OPTION: "
-                       : unlock == U_PIPE                ? "NEW TRICK: "
-                                                         : "NEW COMMAND: ";
+    const char* kind = unlock == U_LSA || unlock == U_LSLA ? "New Option: "
+                       : unlock == U_PIPE                ? "New Trick: "
+                                                         : "New Command: ";
     cl_copy(banner, sizeof banner, kind);
     cl_cat(banner, sizeof banner, cl_unlock_name(unlock));
     // Centre the banner.
@@ -249,7 +249,7 @@ static void start_win(ClGame* g)
     {
         uint8_t row;
         const char* text;
-    } words[] = {{1, "case"}, {2, "complete"}, {5, "A: next"}, {6, "B: home"}};
+    } words[] = {{1, "Case"}, {2, "Complete"}, {5, "A: Next"}, {6, "B: Home"}};
     unsigned t = last + 6;
     for(unsigned i = 0; i < 4; i++)
     {
@@ -716,7 +716,7 @@ static void cursor(uint8_t* fb, int col, int row)
 static void draw_menu(ClGame* g)
 {
     uint8_t* fb = g->fb;
-    gfx_text(fb, 0, 0, "cyberlab");
+    gfx_text(fb, 0, 0, "CyberLab");
     if(blink_on(g))
         cursor(fb, 8, 0);
     if(g->screen == SCR_HOME)
@@ -730,11 +730,11 @@ static void draw_menu(ClGame* g)
             {
                 while(strlen(row) < 17)
                     cl_cat(row, sizeof row, " ");
-                cl_cat(row, sizeof row, "soon");
+                cl_cat(row, sizeof row, "Soon");
             }
             gfx_text(fb, 0, (int)(2 + i) * 8, row);
         }
-        gfx_text(fb, 0, 56, g->menu == CATEGORIES ? "> exit" : "  exit");
+        gfx_text(fb, 0, 56, g->menu == CATEGORIES ? "> Exit" : "  Exit");
         return;
     }
     gfx_text(fb, 0, 8, categories[g->category]);
@@ -746,8 +746,8 @@ static void draw_menu(ClGame* g)
         gfx_text(fb, 0, (int)(3 + i) * 8, row);
     }
     static const char* const about[LEVELS] = {
-        "2 boxes, step by step", "kits, gentle nudges", "3 boxes, few hints",
-        "no hints at all"};
+        "2 boxes, step by step", "Kits, gentle nudges", "3 boxes, few hints",
+        "No hints at all"};
     gfx_text(fb, 0, 56, about[g->menu]);
 }
 
@@ -813,7 +813,7 @@ static void draw_term(ClGame* g)
     }
     if(g->paused)
     {
-        static const char more[] = "-- more: press A --";
+        static const char more[] = "-- More: press A --";
         gfx_fill(fb, 0, 56, CL_W, 8, 1);
         for(unsigned c = 0; more[c]; c++)
             gfx_char(fb, 6 + (int)c * 6, 56, more[c], false);
@@ -823,8 +823,8 @@ static void draw_term(ClGame* g)
         return;
     if(g->quit_ask)
     {
-        gfx_text(fb, 0, 48, "leave this case?");
-        gfx_text(fb, 0, 56, "A yes  B no");
+        gfx_text(fb, 0, 48, "Leave this case?");
+        gfx_text(fb, 0, 56, "A: Yes  B: No");
         return;
     }
     Prompt p;
@@ -868,7 +868,7 @@ static void draw_help(ClGame* g)
         "strings", "exiftool", "unzip", "echo", "base64", "git", "curl",
         "nc",   "sudo",      "gcc", "./",       "wget"};
     char head[24];
-    cl_copy(head, sizeof head, "help: ");
+    cl_copy(head, sizeof head, "Help: ");
     if(g->help_cmd < CMDS)
         cl_cat(head, sizeof head, names[g->help_cmd]);
     gfx_fill(fb, 0, 0, CL_W, 8, 1);
@@ -880,7 +880,7 @@ static void draw_help(ClGame* g)
         if(line)
             gfx_text(fb, 0, (int)(2 + i) * 8, line);
     }
-    gfx_text(fb, 0, 56, "any button: back");
+    gfx_text(fb, 0, 56, "Any button: Back");
 }
 
 void cl_game_draw(ClGame* g)
