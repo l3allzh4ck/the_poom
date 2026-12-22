@@ -35,6 +35,7 @@ typedef enum
     LV_BEGIN,
     LV_INTER,
     LV_ADV,
+    LV_FSOC, // F Society: adds nmap and searchsploit
     LEVELS
 } ClLevel;
 
@@ -62,6 +63,8 @@ typedef enum
     U_SUDO,
     U_GCC,
     U_WGET,
+    U_NMAP,
+    U_SPLOIT,
     UNLOCKS
 } ClUnlock;
 
@@ -86,6 +89,8 @@ typedef enum
     C_GCC,
     C_RUN,
     C_WGET,
+    C_NMAP,
+    C_SPLOIT,
     CMDS
 } ClCmd;
 
@@ -122,7 +127,7 @@ enum
     MAX_BOXES   = 4,
     MAX_NODES   = 96,
     MAX_PAYS    = 14,
-    MAX_RES     = 10,
+    MAX_RES     = 16,
     MAX_STEPS   = 12,
     PAY_LINES   = 6,
     MAX_SLOTS   = 5,
@@ -149,6 +154,8 @@ typedef enum
     S_NC,
     S_SUDO,
     S_WGET,
+    S_SCAN,    // nmap a box you've been pointed at
+    S_EXPLOIT, // searchsploit the service the scan found: a way in
     STEP_KINDS
 } ClStepKind;
 
@@ -210,7 +217,9 @@ typedef enum
     R_VAR,
     R_URL,  // curl -I shows headers
     R_FILE, // wget saves a file
-    R_SVC
+    R_SVC,
+    R_HOST, // nmap scans it
+    R_VULN  // searchsploit looks it up
 } ClResKind;
 
 typedef struct
@@ -291,6 +300,8 @@ const char* cl_help(unsigned cmd, unsigned line); // 4 lines, NULL past end
 const char* cl_unlock_name(unsigned unlock);
 const char* cl_unlock_info(unsigned unlock);
 const char* cl_level_name(unsigned level);
+const char* cl_theme_org(const ClWorld* w);    // the company the case is set in
+const char* cl_theme_target(const ClWorld* w); // what the contact wants from it
 unsigned cl_brief(const ClWorld* w, ClLine* out, unsigned max);
 unsigned cl_hint(const ClWorld* w, ClPlay* p, ClLine* out, unsigned max);
 unsigned cl_after_unlock(const ClWorld* w,

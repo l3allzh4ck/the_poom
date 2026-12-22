@@ -7,16 +7,16 @@
 static const char* const labels[CMDS] = {
     "ls",   "cd",        "cat", "pwd",     "ssh", "exit", "grep",
     "strings", "exiftool", "unzip", "echo", "base64 -d", "git", "curl -I",
-    "nc",   "sudo",      "gcc", "./",      "wget"};
+    "nc",   "sudo",      "gcc", "./",      "wget", "nmap", "searchsploit"};
 static const uint8_t cmd_unlock[CMDS] = {
     U_LS,   U_CD,     U_CAT,    U_PWD, U_SSH, U_SSH, U_GREP,
     U_STRINGS, U_EXIF, U_UNZIP, U_ECHO, U_BASE64, U_GIT, U_CURL,
-    U_NC,   U_SUDO,   U_GCC,    U_GCC, U_WGET};
+    U_NC,   U_SUDO,   U_GCC,    U_GCC, U_WGET, U_NMAP, U_SPLOIT};
 
 static const char* const unlock_names[UNLOCKS] = {
     "ls",    "cd",    "cat",    "pwd",    "ssh",  "ls -a", "grep",
     "strings", "exiftool", "unzip", "echo", "ls -la", "pipe |", "base64",
-    "git",   "curl",  "nc",     "sudo",   "gcc",  "wget"};
+    "git",   "curl",  "nc",     "sudo",   "gcc",  "wget", "nmap", "searchsploit"};
 static const char* const unlock_info[UNLOCKS] = {
     "Lists files",          "Changes folder",      "Prints a file",
     "Shows where you are",  "Logs into a box",     "Shows hidden files",
@@ -24,7 +24,8 @@ static const char* const unlock_info[UNLOCKS] = {
     "Opens zip archives",   "Prints text, vars",   "Shows dates, owners",
     "Feeds one cmd to next", "Decodes base64",     "Reads repo history",
     "Reads web headers",    "Talks to a service",  "Runs as root",
-    "Compiles C code",      "Downloads a file"};
+    "Compiles C code",      "Downloads a file",    "Lists a box's ports",
+    "Finds known exploits"};
 
 static const char* const help[CMDS][4] = {
     {"ls [OPTION]", "Lists files here.", "-a adds hidden ones.", "E.g. ls -a"},
@@ -45,7 +46,9 @@ static const char* const help[CMDS][4] = {
     {"sudo -l / sudo CMD", "-l lists what you", "may run as root.", "E.g. sudo cat F"},
     {"gcc FILE.c -o NAME", "Compiles C source", "into a program.", "Run it with ./NAME"},
     {"./PROGRAM FILE", "Runs a program in", "this folder.", "E.g. ./decoder x"},
-    {"wget URL", "Downloads a file", "into this folder.", "E.g. wget http://x"}};
+    {"wget URL", "Downloads a file", "into this folder.", "E.g. wget http://x"},
+    {"nmap HOST", "Lists the open ports", "and what runs on", "them. E.g. nmap vault"},
+    {"searchsploit NAME", "Looks a service and", "version up in a list", "of known holes."}};
 
 const char* cl_help(unsigned cmd, unsigned line)
 {
@@ -61,8 +64,8 @@ const char* cl_unlock_info(unsigned u)
 }
 const char* cl_level_name(unsigned level)
 {
-    static const char* const n[LEVELS] = {"Cyber Noob", "Beginner",
-                                          "Intermediate", "Advanced"};
+    static const char* const n[LEVELS] = {"Cyber Noob", "Beginner", "Intermediate",
+                                          "Advanced", "F Society"};
     return level < LEVELS ? n[level] : "";
 }
 
@@ -282,10 +285,15 @@ static void build(const ClWorld* w,
                     opt(o, w->res[r].label, r);
             return;
         case C_NC:
+        case C_NMAP:
+        case C_SPLOIT:
+        {
+            unsigned kind = cmd == C_NC ? R_SVC : cmd == C_NMAP ? R_HOST : R_VULN;
             for(unsigned r = 0; r < w->nres; r++)
-                if(w->res[r].known && w->res[r].kind == R_SVC)
+                if(w->res[r].known && w->res[r].kind == kind)
                     opt(o, w->res[r].label, r);
             return;
+        }
         case C_SUDO:
             if(slot == 1)
             {
@@ -987,6 +995,15 @@ unsigned cl_run(ClWorld* w,
             put(&o, "Connected.");
             reveal(w, p, &o, w->res[a].pay);
             put(&o, "Closed.");
+            break;
+        case C_NMAP:
+            put2(&o, "Scanning ", w->res[a].label);
+            put(&o, "PORT      SERVICE");
+            reveal(w, p, &o, w->res[a].pay);
+            break;
+        case C_SPLOIT:
+            put(&o, "Known holes:");
+            reveal(w, p, &o, w->res[a].pay);
             break;
         case C_SUDO:
             if(a == SUDO_L)

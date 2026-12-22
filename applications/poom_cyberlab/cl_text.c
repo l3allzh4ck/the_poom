@@ -3,12 +3,6 @@
 #include "cl.h"
 #include <string.h>
 
-static const char* const orgs[] = {"Halcyon Freight", "Orrin Labs",
-                                   "Vantor Grain", "Kestrel Air",
-                                   "Brightwell Toys"};
-static const char* const targets[] = {"manifest", "formula", "ledger",
-                                      "roster", "blueprint"};
-
 static unsigned say(ClLine* out, unsigned at, unsigned max, const char* text)
 {
     return at + cl_wrap(text, "?: ", "   ", out + at, max - at);
@@ -21,18 +15,19 @@ unsigned cl_brief(const ClWorld* w, ClLine* out, unsigned max)
     cl_copy(out[n++], sizeof out[0], "> Link established");
     cl_copy(out[n++], sizeof out[0], "> 1 new message");
     cl_copy(buf, sizeof buf, "You're in. This box belongs to ");
-    cl_cat(buf, sizeof buf, orgs[w->theme]);
+    cl_cat(buf, sizeof buf, cl_theme_org(w));
     cl_cat(buf, sizeof buf, ".");
     n = say(out, n, max, buf);
     cl_copy(buf, sizeof buf, "Find their ");
-    cl_cat(buf, sizeof buf, targets[w->theme]);
+    cl_cat(buf, sizeof buf, cl_theme_target(w));
     cl_cat(buf, sizeof buf, ".");
     n = say(out, n, max, buf);
     static const char* const tail[LEVELS] = {
         "Start with ls, then cat start.txt.",
         "You'll need tools. Kits are lying around.",
         "They're careful. Read everything.",
-        "You're on your own after this."};
+        "You're on your own after this.",
+        "Scan what you find. No hand-holding."};
     n = say(out, n, max, tail[w->level]);
     return n;
 }
@@ -130,7 +125,8 @@ static void advice(const ClWorld* w,
             "Dates matter.",          "Pipe strings into grep.",
             "That's base64.",         "Other branches?",
             "Headers can talk.",      "Talk to the service.",
-            "What may you sudo?",     "Download it."};
+            "What may you sudo?",     "Download it.",
+            "Scan that box.",         "Look that version up."};
         cl_copy(buf, size, vague[s->kind]);
         return;
     }
@@ -199,6 +195,14 @@ static void advice(const ClWorld* w,
             cl_copy(buf, size, "wget ");
             cl_cat(buf, size, label);
             break;
+        case S_SCAN:
+            cl_copy(buf, size, "nmap ");
+            cl_cat(buf, size, label);
+            break;
+        case S_EXPLOIT:
+            cl_copy(buf, size, "searchsploit ");
+            cl_cat(buf, size, label);
+            break;
     }
 }
 
@@ -208,11 +212,11 @@ unsigned cl_hint(const ClWorld* w, ClPlay* p, ClLine* out, unsigned max)
     if(p->won)
         return 0;
     if(p->target_seen && !p->target_told && w->level != LV_ADV &&
-       w->level != LV_NOOB)
+       w->level != LV_FSOC && w->level != LV_NOOB)
     {
         p->target_told = true;
         cl_copy(buf, sizeof buf, "That's the ");
-        cl_cat(buf, sizeof buf, targets[w->theme]);
+        cl_cat(buf, sizeof buf, cl_theme_target(w));
         cl_cat(buf, sizeof buf, w->level == LV_BEGIN
                                     ? ". It's locked up. Find the tool."
                                     : ". Useless without the tool.");
@@ -259,7 +263,9 @@ unsigned cl_after_unlock(const ClWorld* w, const ClPlay* p, ClLine* out, unsigne
         "Some ports just talk.",
         "Check what root lets you do.",
         "Source code is a recipe.",
-        "Pull files down to you."};
+        "Pull files down to you.",
+        "Every open port is a door.",
+        "Old versions have old holes."};
     (void)w;
     if(p->new_unlock >= UNLOCKS || !lines[p->new_unlock][0])
         return 0;

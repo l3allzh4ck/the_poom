@@ -130,6 +130,25 @@ int main(int argc, char** argv)
         printf("menu: back/leave handling wrong\n");
         bad++;
     }
+    // ./settings: change the volume, then back to the menu.
+    press(CK_LEFT);
+    while(g.first != LEVELS)
+        press(CK_UP);
+    press(CK_RIGHT); // no category part for settings
+    press(CK_A);
+    press(CK_DOWN);
+    press(CK_RIGHT);
+    if(g.screen != SCR_SETTINGS || g.field != 0 || g.set.volume != 4 || !g.set_dirty)
+    {
+        printf("settings: volume didn't change\n");
+        bad++;
+    }
+    press(CK_B);
+    if(g.screen != SCR_MENU)
+    {
+        printf("settings: B didn't go back\n");
+        bad++;
+    }
     for(unsigned level = 0; level < LEVELS; level++)
         for(unsigned s = 1; s <= seeds; s++)
         {
@@ -146,7 +165,8 @@ int main(int argc, char** argv)
                 continue;
             }
             // Roll the difficulty to this level (the menu keeps the last pick).
-            while(g.level != level)
+            press(CK_LEFT);
+            while(g.first != level)
                 press(CK_DOWN);
             press(CK_RIGHT);
             if(s % 4 == 0)

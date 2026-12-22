@@ -44,7 +44,8 @@ int main(int argc, char** argv)
             assert(g.screen <= SCR_WIN);
             assert(g.nhist <= HIST);
             assert(g.nqueue <= QUEUE);
-            assert(g.field < 2 && g.level < LEVELS && g.pick < PICKS);
+            assert(g.field < 2 && g.level < LEVELS && g.pick < PICKS && g.first < LEVELS + 2);
+            assert(g.set_row < 5 && g.set.volume >= 1 && g.set.volume <= 5);
             assert(g.cust_row <= CATEGORIES && g.roll_t <= 5);
             assert(g.scroll <= HIST);
             if(g.screen == SCR_CUSTOM)

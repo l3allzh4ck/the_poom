@@ -158,26 +158,37 @@ typedef struct
     const char *org, *target, *detail[3];
 } Theme;
 static const Theme themes[] = {
-    {"Halcyon Freight",
-     "manifest",
-     {"Dock 3, crate 12", "Spare rotor parts", "Ship: Grey Petrel"}},
-    {"Orrin Labs",
-     "formula",
-     {"Batch 7, vat 2", "Blue glaze, no lead", "Kiln at 1240 C"}},
-    {"Vantor Grain",
-     "ledger",
-     {"Silo 4: 4120 t", "Barley, grade B", "Buyer: Coastline"}},
-    {"Kestrel Air",
-     "roster",
-     {"Crew B, gate 9", "Night run to Nolan", "Plane: KX-204"}},
-    {"Brightwell Toys",
-     "blueprint",
-     {"Robot cat, Mk 2", "Launch: spring", "Price: 39.95"}},
+    {"Veyrax Group", "roadmap", {"Project Lantern", "Ship date: Q3", "Budget: 4.2M"}},
+    {"Ironveil Networks", "netmap", {"Core: rack 7", "VPN hub: Tarrow", "Uplink: 40G"}},
+    {"Corvane Dynamics", "schematic", {"Drone arm, rev 6", "Motor: CD-40", "Test site: Moor 2"}},
+    {"Nullspire Labs", "prototype", {"Chip: NS-9", "Yield: 61%", "Fab: line 3"}},
+    {"Tarnis Grid", "gridplan", {"Substation 14", "Cutover: 02:00", "Backup: line C"}},
+    {"Grayvault Holdings", "merger", {"Target: Vell & Co", "Offer: 1.1B", "Vote: Friday"}},
+    {"Ostrel Systems", "watchlist", {"Cams online: 412", "Zone: Old Quarter", "Keep: 90 days"}},
+    {"Zenthar Robotics", "firmware", {"Unit: ZR-7 arm", "Build 4.11", "Patch: Tuesday"}},
+    {"Quorvix Data", "dossier", {"Client: Pale Fox", "Contract 7781", "Status: renewed"}},
+    {"Mordaine Industries", "payroll", {"Staff: 2,140", "Run date: 28th", "Bonus pool: 6%"}},
+    {"Saltrine Cloud", "billing", {"Tenant 3381", "Plan: Titan tier", "Owed: 18,400"}},
+    {"Helvane Media", "campaign", {"Launch: May 3", "Spend: 900K", "Code: Red Kite"}},
+    {"Drakmoor Logistics", "manifest", {"Dock 3, crate 12", "Spare rotor parts", "Ship: Grey Petrel"}},
+    {"Solvane Biotech", "formula", {"Batch 7, vat 2", "Strain: SB-12", "Store at -80 C"}},
+    {"Axiomar Corp", "blueprint", {"Tower 2, floor 40", "Server hall B", "Opens: autumn"}},
+    {"Kelvrin Security", "audit", {"Finding 12: open", "Risk: high", "Owner: IT ops"}},
 };
 enum
 {
     THEMES = sizeof themes / sizeof themes[0]
 };
+
+const char* cl_theme_org(const ClWorld* w)
+{
+    return themes[w->theme % THEMES].org;
+}
+
+const char* cl_theme_target(const ClWorld* w)
+{
+    return themes[w->theme % THEMES].target;
+}
 
 static const char* const fillers[][3] = {
     {"todo.txt", "Fix the printer.", "Order more tea."},
@@ -383,6 +394,10 @@ static uint32_t needs(unsigned kind, bool enc_var)
             return 1u << U_SUDO;
         case S_WGET:
             return 1u << U_WGET;
+        case S_SCAN:
+            return 1u << U_NMAP;
+        case S_EXPLOIT:
+            return 1u << U_SPLOIT;
         default:
             return 0;
     }
@@ -390,8 +405,21 @@ static uint32_t needs(unsigned kind, bool enc_var)
 
 static bool is_action(unsigned kind)
 {
-    return kind == S_VAR || kind == S_CURL || kind == S_NC || kind == S_WGET;
+    return kind == S_VAR || kind == S_CURL || kind == S_NC || kind == S_WGET ||
+           kind == S_SCAN || kind == S_EXPLOIT;
 }
+
+// Steps that hand you the next box: a login file, or an exploit found
+// with searchsploit.
+static bool is_login(unsigned kind)
+{
+    return kind == S_LOGIN || kind == S_EXPLOIT;
+}
+
+// Fictional services and versions for nmap to find.
+static const char* const services[] = {"vaultd 1.4",   "gatekeep 2.1", "lanternd 0.9",
+                                       "mossweb 1.7",  "pagerd 2.0",   "ferryd 4.4",
+                                       "tallyd 3.2",   "quayd 1.1"};
 
 static const uint8_t target_unlocks[] = {NONE,     U_EXIF, U_STRINGS, U_UNZIP,
                                          U_BASE64, U_GIT,  U_GCC,     U_SUDO};
@@ -469,6 +497,7 @@ static void plan(Gen* g, uint8_t* kinds, unsigned* count, bool* enc_var)
         }
         case LV_INTER:
         case LV_ADV:
+        case LV_FSOC:
         {
             unsigned got_mid = draw(g, mid, sizeof mid, 3, a, *enc_var);
             unsigned got_beg = draw(g, beg, sizeof beg, 1, b, *enc_var);
@@ -478,7 +507,7 @@ static void plan(Gen* g, uint8_t* kinds, unsigned* count, bool* enc_var)
                 mix[m++] = a[i];
             for(unsigned i = 0; i < got_beg; i++)
                 mix[m++] = b[i];
-            if(w->level == LV_ADV)
+            if(w->level >= LV_ADV)
             {
                 if(w->target_kind != T_ROOT)
                     mix[m++] = S_SUDO;
@@ -486,7 +515,7 @@ static void plan(Gen* g, uint8_t* kinds, unsigned* count, bool* enc_var)
                     mix[m++] = S_WGET;
             }
             shuffle(g, mix, m);
-            unsigned logins = w->level == LV_ADV ? 2 + pick(&g->r, 2) : 2;
+            unsigned logins = w->level >= LV_ADV ? 2 + pick(&g->r, 2) : 2;
             unsigned every  = m / logins;
             if(!every)
                 every = 1;
@@ -524,13 +553,25 @@ static void plan(Gen* g, uint8_t* kinds, unsigned* count, bool* enc_var)
         }
     if(kinds[n - 1] == S_LOGIN)
         kinds[n++] = S_NOTE;
+    // F Society: every way into a new box is found by scanning it and
+    // looking up what runs there.
+    if(w->level == LV_FSOC)
+        for(unsigned i = 0; i < n && n < MAX_STEPS + 3; i++)
+            if(kinds[i] == S_LOGIN)
+            {
+                memmove(&kinds[i + 1], &kinds[i], n - i);
+                kinds[i]     = S_SCAN;
+                kinds[i + 1] = S_EXPLOIT;
+                n++;
+                i++;
+            }
     // Keep within limits: drop middle gadgets that don't follow a login.
     unsigned room = MAX_STEPS - (w->target_kind == T_ENC ? 1u : 0u);
     while(n > room)
     {
         unsigned drop = 0;
         for(unsigned i = n - 1; i > 1; i--)
-            if(kinds[i] != S_LOGIN && kinds[i - 1] != S_LOGIN)
+            if(!is_login(kinds[i]) && kinds[i] != S_SCAN && !is_login(kinds[i - 1]))
             {
                 drop = i;
                 break;
@@ -657,6 +698,16 @@ static void point(Gen* g, ClPay* p, unsigned next)
             say(p, w->res[s->res].label);
             grant(p, G_RES, s->res);
             break;
+        case S_SCAN:
+            say2(p, "New box: ", w->res[s->res].label);
+            say(p, "Scan it for a way in.");
+            grant(p, G_RES, s->res);
+            break;
+        case S_EXPLOIT:
+            say(p, "Look that up:");
+            say(p, w->res[s->res].label);
+            grant(p, G_RES, s->res);
+            break;
     }
 }
 
@@ -706,18 +757,20 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         (1u << U_LS) | (1u << U_CD) | (1u << U_CAT) | (1u << U_PWD) |
             (1u << U_SSH),
         0x7FFu, // everything up to echo
-        0xFFFFu // everything up to nc
+        0xFFFFu, // everything up to nc
+        (1u << U_NMAP) - 1u // everything up to wget
     };
     w->start_unlocks = starts[w->level];
     static const uint8_t targets[LEVELS][2] = {
-        {T_PLAIN, T_PLAIN}, {T_IMG, T_BIN}, {T_B64, T_GIT}, {T_ENC, T_ROOT}};
+        {T_PLAIN, T_PLAIN}, {T_IMG, T_BIN}, {T_B64, T_GIT}, {T_ENC, T_ROOT},
+        {T_ENC, T_ROOT}};
     w->target_kind = targets[w->level][pick(&g->r, 2)];
     if(w->level == LV_BEGIN && pick(&g->r, 3) == 0)
         w->target_kind = T_ZIP;
     w->target_unlock = target_unlocks[w->target_kind];
 
     // Boxes: your foothold, then one per login.
-    uint8_t kinds[MAX_STEPS + 4];
+    uint8_t kinds[MAX_STEPS + 8];
     unsigned n;
     bool enc_var;
     plan(g, kinds, &n, &enc_var);
@@ -725,7 +778,7 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         n = MAX_STEPS;
     unsigned logins = 0;
     for(unsigned i = 0; i < n; i++)
-        logins += kinds[i] == S_LOGIN;
+        logins += is_login(kinds[i]);
     w->nboxes = (uint8_t)(1 + logins);
     if(w->nboxes > MAX_BOXES)
         w->nboxes = MAX_BOXES;
@@ -745,6 +798,7 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         wordpick[i] = (uint8_t)i;
     shuffle(g, wordpick, 6);
     unsigned nwords = 0, nvars = 0, nwebs = 0;
+    unsigned nsvcs = pick(&g->r, sizeof services / sizeof services[0]); // no repeats
     // Decoy words are always offered to grep.
     unsigned decoy = add_res(g, R_WORD, "error");
     w->res[decoy].known = true;
@@ -760,7 +814,7 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         s->res     = NONE;
         s->unlock  = NONE;
         s->pay     = (uint8_t)add_pay(g, i);
-        if(i > 0 && kinds[i - 1] == S_LOGIN && box + 1 < w->nboxes)
+        if(i > 0 && is_login(kinds[i - 1]) && box + 1 < w->nboxes)
             box++;
         if(i == 0)
             dir = w->box[0].home;
@@ -885,6 +939,18 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
                 w->res[s->res].pay = s->pay;
                 break;
             }
+            case S_SCAN:
+            {
+                unsigned nb = box + 1 < w->nboxes ? box + 1u : box;
+                s->res      = (uint8_t)add_res(g, R_HOST, w->box[nb].host);
+                w->res[s->res].pay = s->pay;
+                break;
+            }
+            case S_EXPLOIT:
+                s->res = (uint8_t)add_res(
+                    g, R_VULN, services[nsvcs++ % (sizeof services / sizeof services[0])]);
+                w->res[s->res].pay = s->pay;
+                break;
             case S_SUDO:
                 s->node = (uint8_t)add_node(g, box, dir, N_TEXT, "keys.txt");
                 w->node[s->node].flags |= NF_ROOT;
@@ -1011,9 +1077,32 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         ClPay* p  = &w->pay[s->pay];
         switch(s->kind)
         {
+            case S_SCAN:
+            {
+                // What nmap prints: ssh on its port and one more service.
+                unsigned nb = s->box + 1 < w->nboxes ? s->box + 1u : s->box;
+                char line[24], num[8];
+                cl_num(num, sizeof num, w->box[nb].port, 1);
+                cl_copy(line, sizeof line, num);
+                cl_cat(line, sizeof line, "/tcp");
+                while(strlen(line) < 10)
+                    cl_cat(line, sizeof line, " ");
+                cl_cat(line, sizeof line, "ssh");
+                say(p, line);
+                static const char* const ports[] = {"8080/tcp  ", "8443/tcp  ",
+                                                    "9090/tcp  ", "5000/tcp  "};
+                cl_copy(line, sizeof line, ports[pick(&g->r, 4)]);
+                if(i + 1 < n && w->step[i + 1].kind == S_EXPLOIT)
+                    cl_cat(line, sizeof line, w->res[w->step[i + 1].res].label);
+                say(p, line);
+                break;
+            }
             case S_LOGIN:
+            case S_EXPLOIT:
             {
                 unsigned nb = s->box + 1 < w->nboxes ? s->box + 1u : s->box;
+                if(s->kind == S_EXPLOIT)
+                    say(p, "Default login left:");
                 char port[8];
                 cl_num(port, sizeof port, w->box[nb].port, 1);
                 say2(p, "ssh -p ", port);
@@ -1078,7 +1167,8 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
             char nm[16];
             unsigned at_c = 0;
             // "ls -a" becomes "ls-a.kit": file names have no spaces.
-            for(const char* c = cl_unlock_name(u); *c && at_c < 10; c++)
+            const char* kn = u == U_SPLOIT ? "sploit" : cl_unlock_name(u);
+            for(const char* c = kn; *c && at_c < 9; c++)
                 if(*c != ' ' && *c != '|')
                     nm[at_c++] = *c;
             nm[at_c] = 0;
@@ -1094,7 +1184,7 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
     }
 
     // Decoys: extra folders and harmless files.
-    static const uint8_t decoys[LEVELS] = {1, 3, 4, 5};
+    static const uint8_t decoys[LEVELS] = {1, 3, 4, 5, 5};
     for(unsigned b = 0; b < w->nboxes; b++)
         for(unsigned k = 0; k < decoys[w->level]; k++)
         {

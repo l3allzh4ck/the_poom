@@ -2,14 +2,18 @@
 // Device glue: buttons in, frames out. The game itself lives in cl_*.c.
 #include "poom_cyberlab.h"
 #include "Arduboy2.h"
+#include "bsp_pong.h"
 #include "button_driver.h"
+#include "cl_fx.h"
 #include "cl_ui.h"
+#include "driver/gpio.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "i2c.h"
 #include "input_events.h"
 #include "poom_sbus.h"
 #include <string.h>
@@ -149,7 +153,14 @@ static void game(void* arg)
     ClGame* g  = &s->game;
     poom_arduboy_begin();
     poom_arduboy_set_text_size(1);
+    // The screen takes 400 kHz, as in the POOM's other games, which makes
+    // the rain about four times smoother. Hold Down while CyberLab starts to
+    // stay at the usual 100 kHz.
+    if(gpio_get_level(PIN_NUM_DOWN) != 0)
+        (void)i2c_set_device_speed(0x3C, 400000); // the OLED's address
     memset(s->shown, 0xFF, sizeof s->shown);
+    (void)cl_fx_load(&g->set);
+    cl_fx_start(&g->set);
     ESP_LOGI("CyberLab", "terminal edition started");
     for(;;)
     {
@@ -159,6 +170,13 @@ static void game(void* arg)
         if(quit)
             break;
         cl_game_tick(g, now_ms());
+        if(g->set_dirty)
+        {
+            g->set_dirty = false;
+            cl_fx_settings(&g->set);
+            cl_fx_save(&g->set);
+        }
+        cl_fx_play(cl_game_take_sfx(g));
         cl_game_draw(g);
         // The screen link is slow (a whole frame takes ~90 ms at 100 kHz),
         // so only the 8-pixel-tall pages that changed are sent.
@@ -178,6 +196,7 @@ static void game(void* arg)
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(cl_game_busy(g) ? 20 : 40) + 1);
     }
     ESP_LOGI("CyberLab", "exit");
+    cl_fx_stop();
     poom_sbus_unsubscribe_cb("input/button", button, NULL);
     release(s);
     const uint8_t token = 1;

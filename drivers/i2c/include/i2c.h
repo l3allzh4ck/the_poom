@@ -42,6 +42,15 @@ uint8_t i2c_init(void);
 uint8_t i2c_register_device(uint8_t dev_addr);
 
 /**
+ * @brief Change the SCL clock used for one registered device.
+ *
+ * @param dev_addr 7-bit address of a device added with i2c_register_device().
+ * @param scl_speed_hz New clock in Hz, for example 400000.
+ * @return I2C_STATUS_OK on success, I2C_STATUS_ERROR on failure.
+ */
+uint8_t i2c_set_device_speed(uint8_t dev_addr, uint32_t scl_speed_hz);
+
+/**
  * @brief Start a staged I2C transaction by clearing the internal TX buffer.
  */
 void i2c_start(void);

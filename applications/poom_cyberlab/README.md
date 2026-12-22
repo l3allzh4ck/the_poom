@@ -13,31 +13,43 @@ falling-character rain wipes the words away and uncovers a large CyberLab
 title in their place, and the menu appears. Any button skips straight to
 the menu.
 
-## Start menu
+## Main menu
+
+The menu looks like the in-game command line. The top shows a short line
+about the highlighted choice, then a line separates it from the prompt:
 
 ```
-$ start
-Difficulty:
-   Cyber Noob
-Category:
-   Mixed
+$ ./bravo-2
 ```
 
-- **Left/Right** moves between Difficulty and Category. A small blinking
-  ^/v marker sits beside the value you're changing.
-- **Up/Down** rolls the value like a slot-machine reel: the old word
-  slides out and thins away while the next one slides in.
-- **A** on Difficulty moves to Category. **A** on Category starts a case.
-- **B** asks "Leave? A: Yes  B: No".
+- **Up/Down** rolls the highlighted part, like the reel in the game.
+- **Left/Right** moves between the two parts: the level (alpha, bravo,
+  charlie, delta, echo) and the category number after the dash.
+- **A** runs it from either part. **B** asks "Leave? A: Yes  B: No".
 
-Category rolls through Mixed, General Skills, the categories that aren't
-built yet (with a padlock), and Custom. Custom opens a checklist
-with [x]/[ ] beside each category: A ticks or unticks the highlighted one,
-A on Start begins, B goes back.
+The first part also rolls to `settings` and `exit`. Categories are
+1 Mixed, 2 General Skills, 3 Cryptography, 4 Forensics, 5 Web Exploitation,
+6 Reverse Engineering and 7 Custom. Only General Skills is built so far, so
+3 to 6 show a padlock and say "Coming soon.", and Mixed and Custom play
+General Skills cases. Custom opens a checklist with [x]/[ ] beside each category:
+A ticks or unticks the highlighted one, A on Start begins, B goes back.
+
+## Settings
+
+`$ ./settings` has sound on/off, volume, lights on/off and brightness.
+Up/Down pick a row, Left/Right or A change it, B goes back. The choices are
+saved on the POOM and kept between games.
+
+## Sound and lights
+
+Short buzzer tunes and LED effects play on key presses, running a command,
+unlocking a kit, the paw hint, an error and a win. Settings turns each off
+or sets its level.
 
 ## Playing
 
-The screen is a bare terminal. An unknown contact types out your brief and
+The screen is a bare terminal, with a line between the story above and
+the command line below. An unknown contact types out your brief and
 sometimes nudges you. You build commands with the buttons, no typing:
 
 - **Up/Down** changes the highlighted part of the command. The choices
@@ -61,7 +73,8 @@ choices too, like `cd /srv/ops`.
 
 If you're stuck for a while, a small paw print flashes twice beside the
 file or folder you need, when it's on the reel: after 3 commands on Cyber
-Noob, 6 on Beginner, 10 on Intermediate, and never on Advanced.
+Noob, 6 on Beginner, 10 on Intermediate, and never on Advanced or
+F Society.
 
 Reading a `.kit` file unlocks a new command, with the falling-character
 rain. Its lines land out of the rain and settle onto white bars; A or B
@@ -76,9 +89,8 @@ bars beside it, and the rain drains away.
 
 ## Categories and levels
 
-The menu's Category field lists the picoCTF-style categories. Only
-**General Skills** is built so far, so Mixed and Custom play General
-Skills cases for now. The others show with a padlock.
+The menu's category number picks the picoCTF-style category. Only **General Skills**
+is built so far.
 
 | Level | New commands (from kits) | Boxes | Contact |
 | --- | --- | --- | --- |
@@ -86,6 +98,13 @@ Skills cases for now. The others show with a padlock.
 | Beginner | ls -a, grep, strings, exiftool, unzip, echo | 2 | nudges when stuck |
 | Intermediate | ls -la, pipes, base64 -d, git, curl -I, nc | 3 | vague hints |
 | Advanced | sudo -l / sudo, gcc and ./program, wget | 3-4 | brief only |
+| F Society | nmap, searchsploit | 3-4 | brief only |
+
+In the menu the levels are alpha (Cyber Noob) to delta (Advanced), and echo
+is F Society. F Society builds on Advanced: each new box has to be scanned
+with `nmap` to see its ports and service versions, and `searchsploit` on a
+version shows the known hole that gets you in. The targets are invented
+companies, and the scans and exploits are only game text.
 
 ## Code layout
 
@@ -93,6 +112,7 @@ Skills cases for now. The others show with a padlock.
 - `cl_cmd.c`: the simulated shell: command slots, choices and output.
 - `cl_text.c`: the contact's brief, nudges and sign-off.
 - `cl_ui.h`, `cl_ui.c`, `cl_gfx.c`: screens, typing, rain and drawing.
+- `cl_fx.h`, `cl_fx.c`: buzzer tunes, LED effects and saved settings.
 - `poom_cyberlab.c`: device glue: buttons in, frames out.
 
 The game files are plain C11 with no device headers, so all of it runs in
@@ -129,7 +149,10 @@ cd standalone
 idf.py -B build/slot -D IDF_TARGET=esp32c5 build
 ```
 
+The OLED runs at 400 kHz in CyberLab for smoother drawing. Hold Down while
+it starts to keep the normal 100 kHz.
+
 Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
-GAME SLOT → LOAD NEW BIN**. Leave from the start menu with B, then A. In the standalone
+GAME SLOT → LOAD NEW BIN**. Leave from the main menu with B, then A, or run `exit`. In the standalone
 Game Slot, exit shows a closed screen: press A to reopen CyberLab or power
 off and on to boot POOM.

@@ -206,6 +206,12 @@ bool walk_solve(Walker* k)
             case S_NC:
                 walk_do(k, "nc", lb, NULL, NULL);
                 break;
+            case S_SCAN:
+                walk_do(k, "nmap", lb, NULL, NULL);
+                break;
+            case S_EXPLOIT:
+                walk_do(k, "searchsploit", lb, NULL, NULL);
+                break;
             case S_SUDO:
                 walk_do(k, "sudo", "-l", NULL, NULL);
                 walk_do(k, "sudo", "cat", nm, NULL);

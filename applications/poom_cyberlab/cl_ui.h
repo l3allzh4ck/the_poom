@@ -18,6 +18,7 @@ typedef enum
     SCR_INTRO,
     SCR_MENU,
     SCR_CUSTOM,
+    SCR_SETTINGS,
     SCR_TERM,
     SCR_HELP,
     SCR_RAIN,
@@ -54,14 +55,36 @@ typedef struct
     ClLine row[8]; // banner on row 2, info row 4, contact rows 6-7
 } ClRain;
 
+// Sounds and light effects the game asks for; the device glue plays them.
+enum
+{
+    SFX_KEY    = 1u << 0, // a value or part moved
+    SFX_RUN    = 1u << 1, // a command ran
+    SFX_UNLOCK = 1u << 2, // New Command
+    SFX_WIN    = 1u << 3, // Case Complete
+    SFX_ERROR  = 1u << 4, // something can't be picked
+    SFX_PAW    = 1u << 5, // the paw print flashed
+    SFX_TITLE  = 1u << 6  // the title appeared in the opening
+};
+
+typedef struct
+{
+    bool sound, lights;
+    uint8_t volume, bright; // 1..5
+} ClSettings;
+
 typedef struct
 {
     ClWorld world;
     ClPlay play;
     uint32_t rng;
     uint8_t screen, back_screen;
-    // menu: field 0 difficulty, 1 category; pick indexes Mixed..Custom
-    uint8_t field, level, pick, cust_row, cust_mask;
+    // ./ menu: field 0 is the first part (alpha..delta, settings, exit),
+    // field 1 the category number; pick indexes Mixed..Custom
+    uint8_t field, first, level, pick, cust_row, cust_mask, set_row;
+    ClSettings set;
+    bool set_dirty; // settings changed since the glue last saved them
+    uint16_t sfx;   // SFX_* waiting to be played
     const char* note; // short message on the bottom row of a menu
     uint32_t note_until;
     // slot-machine roll of a changed value: what 0/1 menu field, 2 command slot
@@ -92,6 +115,7 @@ bool cl_game_key(ClGame* g, ClKey key); // false: leave CyberLab
 void cl_game_tick(ClGame* g, uint32_t ms);
 void cl_game_draw(ClGame* g);           // renders into g->fb
 bool cl_game_busy(const ClGame* g);     // typing or animating
+uint16_t cl_game_take_sfx(ClGame* g);   // SFX_* asked for since the last call
 
 // Drawing on a page-layout 1-bit buffer (cl_gfx.c)
 void gfx_clear(uint8_t* fb);

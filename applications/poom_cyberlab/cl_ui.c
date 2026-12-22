@@ -23,9 +23,31 @@ static const char* const picks[PICKS] = {"Mixed",     "General Skills", "Cryptog
                                          "Custom"};
 enum
 {
-    PICK_CUSTOM = PICKS - 1,
-    ROLL        = 4 // frames a value takes to roll into place
+    PICK_CUSTOM    = PICKS - 1,
+    ROLL           = 4, // frames a value takes to roll into place
+    FIRST_SETTINGS = LEVELS,
+    FIRST_EXIT,
+    FIRSTS,
+    SET_SOUND = 0,
+    SET_VOLUME,
+    SET_LIGHTS,
+    SET_BRIGHT,
+    SET_BACK,
+    SET_ROWS
 };
+
+// The ./ menu's first part: the four levels, then settings and exit.
+static const char* const firsts[FIRSTS] = {"alpha", "bravo", "charlie", "delta",
+                                           "echo",  "settings", "exit"};
+static const char* const first_about[FIRSTS] = {
+    "2 boxes, step by step.", "Kits, gentle nudges.", "3 boxes, few hints.",
+    "No hints at all.",       "Scan, exploit, own.",  "Sound and lights.",
+    "Leave CyberLab."};
+// Its second part: the category number.
+static const char* const pick_keys[PICKS] = {"1", "2", "3", "4", "5", "6", "7"};
+static const char* const pick_about[PICKS] = {
+    "Any category.", "Files, folders, logs.", "Coming soon.", "Coming soon.",
+    "Coming soon.",  "Coming soon.",          "Pick your own mix."};
 
 // Only General Skills has cases so far; the rest show a padlock.
 static bool cat_locked(unsigned c)
@@ -104,6 +126,7 @@ static void type_step(ClGame* g, unsigned chars)
         {
             g->paw_pending = false;
             g->paw_from    = g->now ? g->now : 1;
+            g->sfx |= SFX_PAW;
         }
     }
 }
@@ -122,7 +145,20 @@ static void reset_builder(ClGame* g, unsigned cmd)
     g->slot    = 0;
 }
 
-static void new_case(ClGame* g)
+// The ./ command as it stands, like "bravo-2".
+static void exe_name(const ClGame* g, char* buf, unsigned size)
+{
+    cl_copy(buf, size, firsts[g->first < FIRSTS ? g->first : 0]);
+    if(g->first < LEVELS)
+    {
+        cl_cat(buf, size, "-");
+        cl_cat(buf, size, pick_keys[g->pick < PICKS ? g->pick : 0]);
+    }
+}
+
+// exe: when started from the ./ menu, its command and a loading line come
+// first; NULL for the next case after a win.
+static void new_case(ClGame* g, const char* exe)
 {
     cl_generate(&g->world, g->level, cl_rand(&g->rng));
     cl_begin(&g->world, &g->play);
@@ -131,6 +167,18 @@ static void new_case(ClGame* g)
     g->after  = AFTER_NONE;
     g->scroll = 0;
     reset_builder(g, C_LS);
+    if(exe)
+    {
+        char line[32];
+        cl_copy(line, sizeof line, "$ ./");
+        cl_cat(line, sizeof line, exe);
+        push_hist(g, line);
+        cl_copy(line, sizeof line, "Loading ");
+        cl_cat(line, sizeof line, exe);
+        cl_cat(line, sizeof line, "...");
+        queue(g, line);
+        queue(g, "");
+    }
     ClLine l[10];
     unsigned n = cl_brief(&g->world, l, 10);
     queue_lines(g, l, n);
@@ -200,6 +248,8 @@ static void start_rain(ClGame* g, unsigned unlock)
     const char* kind = unlock == U_LSA || unlock == U_LSLA ? "New Option: "
                        : unlock == U_PIPE                ? "New Trick: "
                                                          : "New Command: ";
+    if(strlen(kind) + strlen(cl_unlock_name(unlock)) > CL_COLS)
+        kind = "New: "; // searchsploit is long
     cl_copy(banner, sizeof banner, kind);
     cl_cat(banner, sizeof banner, cl_unlock_name(unlock));
     // Centre the banner.
@@ -226,6 +276,7 @@ static void start_rain(ClGame* g, unsigned unlock)
     }
     r->done_at = (uint8_t)(t + 10 < 250 ? t + 10 : 250);
     g->screen  = SCR_RAIN;
+    g->sfx |= SFX_UNLOCK;
 }
 
 enum
@@ -298,6 +349,7 @@ static void start_win(ClGame* g)
     }
     r->done_at = (uint8_t)(t + 10 < 250 ? t + 10 : 250);
     g->screen  = SCR_WIN;
+    g->sfx |= SFX_WIN;
 }
 
 static bool rain_landed(const ClRain* r);
@@ -371,7 +423,7 @@ static void rain_step(ClGame* g)
         char line[24];
         cl_copy(line, sizeof line, "+ ");
         cl_cat(line, sizeof line, cl_unlock_name(g->play.new_unlock));
-        cl_cat(line, sizeof line, " unlocked");
+        cl_cat(line, sizeof line, strlen(line) > 10 ? " ready" : " unlocked");
         push_hist(g, line);
         g->play.new_unlock = NONE;
         g->blink_from      = g->now;
@@ -686,7 +738,10 @@ static void intro_step(ClGame* g)
             all = false;
     }
     if(all && !g->wipe_done)
+    {
         g->wipe_done = g->intro;
+        g->sfx |= SFX_TITLE;
+    }
     if(g->wipe_done && g->intro >= g->wipe_done + IN_HOLD)
         finish_intro(g);
 }
@@ -771,7 +826,7 @@ static void after_output(ClGame* g)
     unsigned n = cl_hint(&g->world, &g->play, l, 8);
     queue_lines(g, l, n);
     // Stuck for a while? A paw print flashes by the entry you need.
-    static const uint8_t every[LEVELS] = {3, 6, 10, 0};
+    static const uint8_t every[LEVELS] = {3, 6, 10, 0, 0};
     unsigned k = every[g->world.level];
     if(k && g->play.since_progress && g->play.since_progress % k == 0)
         g->paw_pending = true;
@@ -812,6 +867,7 @@ void cl_game_init(ClGame* g, uint32_t seed)
     g->rng       = seed ? seed : 0xC0FFEEu;
     g->screen    = SCR_INTRO;
     g->cust_mask = 1; // General Skills ticked
+    g->set       = (ClSettings){true, true, 3, 3};
 }
 
 bool cl_game_busy(const ClGame* g)
@@ -821,6 +877,13 @@ bool cl_game_busy(const ClGame* g)
     if(g->screen == SCR_WIN)
         return !rain_landed(&g->rain) || g->rain.frame < g->rain.done_at;
     return g->screen == SCR_RAIN || typing(g) || g->after != AFTER_NONE || g->roll_t;
+}
+
+uint16_t cl_game_take_sfx(ClGame* g)
+{
+    uint16_t s = g->sfx;
+    g->sfx     = 0;
+    return s;
 }
 
 static void start_roll(ClGame* g, unsigned what, unsigned old, int dir)
@@ -843,6 +906,16 @@ static void to_menu(ClGame* g)
     g->quit_ask   = false;
     g->roll_t     = 0;
     g->blink_from = g->now;
+}
+
+// Run the ./ command: the level comes from its first part.
+static void launch(ClGame* g)
+{
+    char exe[16];
+    g->level = g->first < LEVELS ? g->first : 0;
+    exe_name(g, exe, sizeof exe);
+    g->sfx |= SFX_RUN;
+    new_case(g, exe);
 }
 
 static void cycle(ClGame* g, int dir)
@@ -906,9 +979,11 @@ static bool term_key(ClGame* g, ClKey key)
     {
         case CK_UP:
             cycle(g, -1);
+            g->sfx |= SFX_KEY;
             break;
         case CK_DOWN:
             cycle(g, 1);
+            g->sfx |= SFX_KEY;
             break;
         case CK_LEFT:
             if(g->slot)
@@ -920,6 +995,7 @@ static bool term_key(ClGame* g, ClKey key)
             break;
         case CK_A:
             run(g);
+            g->sfx |= SFX_RUN;
             break;
         case CK_HOLD_A:
             g->help_cmd    = (uint8_t)cl_cmd_id(&g->world, &g->play, g->sel);
@@ -949,8 +1025,9 @@ static bool term_key(ClGame* g, ClKey key)
     return true;
 }
 
-// The start menu: Left/Right pick a field, Up/Down roll its value,
-// A starts from the last field, B asks before leaving CyberLab.
+// The ./ menu: a pretend command. Left/Right move between its two parts,
+// Up/Down roll the part like the in-game reel, A runs it, B asks before
+// leaving CyberLab.
 static bool menu_key(ClGame* g, ClKey key)
 {
     if(g->quit_ask)
@@ -961,37 +1038,57 @@ static bool menu_key(ClGame* g, ClKey key)
     int dir = key == CK_DOWN ? 1 : key == CK_UP ? -1 : 0;
     if(dir && g->field == 0)
     {
-        unsigned old = g->level;
-        g->level     = (uint8_t)((g->level + LEVELS + dir) % LEVELS);
+        unsigned old = g->first;
+        g->first     = (uint8_t)((g->first + FIRSTS + dir) % FIRSTS);
         start_roll(g, 0, old, dir);
+        g->sfx |= SFX_KEY;
     }
     else if(dir)
     {
         unsigned old = g->pick;
         g->pick      = (uint8_t)((g->pick + PICKS + dir) % PICKS);
         start_roll(g, 1, old, dir);
+        g->sfx |= SFX_KEY;
     }
     else if(key == CK_LEFT && g->field)
+    {
         g->field--;
-    else if(key == CK_RIGHT && g->field < 1)
+        g->sfx |= SFX_KEY;
+    }
+    else if(key == CK_RIGHT && g->field < 1 && g->first < LEVELS)
+    {
         g->field++;
+        g->sfx |= SFX_KEY;
+    }
     else if(key == CK_A || key == CK_HOLD_A)
     {
-        if(g->field == 0)
-            g->field = 1;
+        if(g->first == FIRST_SETTINGS)
+        {
+            g->screen  = SCR_SETTINGS;
+            g->set_row = 0;
+            g->sfx |= SFX_RUN;
+        }
+        else if(g->first == FIRST_EXIT)
+            return false;
         else if(g->pick == PICK_CUSTOM)
         {
             g->screen   = SCR_CUSTOM;
             g->cust_row = 0;
             g->note     = NULL;
+            g->sfx |= SFX_RUN;
         }
         else if(pick_locked(g->pick))
-            note(g, "Coming soon");
+        {
+            note(g, "Coming soon.");
+            g->sfx |= SFX_ERROR;
+        }
         else
-            new_case(g);
+            launch(g);
     }
     else if(key == CK_B)
         g->quit_ask = true;
+    if(g->first >= LEVELS)
+        g->field = 0; // settings and exit take no category
     if(!dir)
         g->roll_t = 0;
     g->blink_from = g->now;
@@ -1011,17 +1108,68 @@ static bool custom_key(ClGame* g, ClKey key)
         if(g->cust_row == CATEGORIES)
         {
             if(g->cust_mask)
-                new_case(g);
-            else
-                note(g, "Tick one first");
+            {
+                launch(g);
+                return true;
+            }
+            note(g, "Tick one first");
+            g->sfx |= SFX_ERROR;
         }
         else if(cat_locked(g->cust_row))
+        {
             note(g, "Coming soon");
+            g->sfx |= SFX_ERROR;
+        }
         else
             g->cust_mask ^= (uint8_t)(1u << g->cust_row);
     }
     else if(key == CK_B || key == CK_LEFT)
         to_menu(g);
+    if(key == CK_UP || key == CK_DOWN || key == CK_A)
+        g->sfx |= SFX_KEY;
+    g->blink_from = g->now;
+    return true;
+}
+
+// Settings: Up/Down pick a row, Left/Right (or A) change it, B goes back.
+static bool settings_key(ClGame* g, ClKey key)
+{
+    ClSettings* s = &g->set;
+    if(key == CK_UP)
+        g->set_row = (uint8_t)((g->set_row + SET_ROWS - 1) % SET_ROWS);
+    else if(key == CK_DOWN)
+        g->set_row = (uint8_t)((g->set_row + 1) % SET_ROWS);
+    else if(key == CK_B || (g->set_row == SET_BACK && (key == CK_A || key == CK_HOLD_A)))
+    {
+        to_menu(g);
+        return true;
+    }
+    else if(key == CK_LEFT || key == CK_RIGHT || key == CK_A)
+    {
+        int d = key == CK_LEFT ? -1 : 1;
+        switch(g->set_row)
+        {
+            case SET_SOUND:
+                s->sound = !s->sound;
+                break;
+            case SET_LIGHTS:
+                s->lights = !s->lights;
+                break;
+            case SET_VOLUME:
+            case SET_BRIGHT:
+            {
+                uint8_t* v = g->set_row == SET_VOLUME ? &s->volume : &s->bright;
+                int nv     = key == CK_A ? (*v % 5) + 1 : *v + d;
+                if(nv >= 1 && nv <= 5)
+                    *v = (uint8_t)nv;
+                break;
+            }
+            default:
+                break;
+        }
+        g->set_dirty = true;
+    }
+    g->sfx |= SFX_KEY; // also lets you hear the new volume
     g->blink_from = g->now;
     return true;
 }
@@ -1038,6 +1186,8 @@ bool cl_game_key(ClGame* g, ClKey key)
             return menu_key(g, key);
         case SCR_CUSTOM:
             return custom_key(g, key);
+        case SCR_SETTINGS:
+            return settings_key(g, key);
         case SCR_HELP:
             g->screen = g->back_screen;
             return true;
@@ -1067,7 +1217,7 @@ bool cl_game_key(ClGame* g, ClKey key)
                 return true;
             }
             if(key == CK_A)
-                new_case(g);
+                new_case(g, NULL);
             else if(key == CK_B)
                 to_menu(g);
             return true;
@@ -1127,19 +1277,6 @@ static void cursor(uint8_t* fb, int col, int row)
 // How far a rolling value has moved, out of 16, for each roll frame.
 static const uint8_t ease[ROLL + 1] = {0, 3, 8, 13, 16};
 
-// A tiny up chevron over a down chevron in one character cell: this value
-// rolls with Up/Down.
-static void updown(uint8_t* fb, int x, int y)
-{
-    // ^ sits just above the letters' top, v just below their baseline, with
-    // a clear gap so the pair doesn't read as a diamond.
-    static const uint8_t rows[11] = {0x04, 0x0A, 0x11, 0, 0, 0, 0, 0, 0x11, 0x0A, 0x04};
-    for(int r = 0; r < 11; r++)
-        for(int c = 0; c < 5; c++)
-            if(rows[r] >> (4 - c) & 1u)
-                gfx_pixel(fb, x + c, y - 2 + r, true);
-}
-
 // A small padlock beside anything that isn't ready yet.
 static void padlock(uint8_t* fb, int x, int y, unsigned level, int y0, int y1)
 {
@@ -1151,67 +1288,9 @@ static void padlock(uint8_t* fb, int x, int y, unsigned level, int y0, int y1)
                 gfx_pixel(fb, x + c, y + r, true);
 }
 
-enum
-{
-    MENU_VX = 18 // where the values sit, under their labels
-};
-
-static void menu_value(uint8_t* fb, int y, const char* word, bool locked, unsigned level, int dy)
-{
-    // Clipped to the value's own row, so a rolling word slides out of sight
-    // rather than over the label.
-    // Locked names stay solid: a dimming pattern breaks up the thin letters
-    // on the real screen, so the padlock alone says they aren't ready.
-    gfx_text_fx(fb, MENU_VX, y + dy, word, level, false, 0, CL_W, y - 1, y + 8, true);
-    if(locked)
-        padlock(fb, MENU_VX + (int)strlen(word) * 6 + 3, y + dy, level, y - 1, y + 8);
-}
-
-static const char* field_word(unsigned field, unsigned v)
-{
-    return field ? picks[v] : cl_level_name(v);
-}
-
 static bool note_on(const ClGame* g)
 {
     return g->note && (int32_t)(g->note_until - g->now) > 0;
-}
-
-static void draw_menu(ClGame* g)
-{
-    uint8_t* fb = g->fb;
-    static const int vy[2] = {21, 45};
-    gfx_text(fb, 0, 0, "$ start");
-    if(blink_on(g))
-        cursor(fb, 8, 0);
-    gfx_text(fb, 0, 9, "Difficulty:");
-    gfx_text(fb, 0, 33, "Category:");
-    for(unsigned f = 0; f < 2; f++)
-    {
-        unsigned v   = f ? g->pick : g->level;
-        bool locked  = f && pick_locked(v);
-        if(g->roll_t && g->roll_what == f)
-        {
-            // Slot-machine roll: the old word slides away as it thins out,
-            // the new one slides in as it fills.
-            unsigned e = ease[g->roll_t];
-            int d      = (int)(9 * e / 16);
-            int dir    = g->roll_dir;
-            menu_value(fb, vy[f], field_word(f, g->roll_old), f && pick_locked(g->roll_old),
-                       16 - e, -dir * d);
-            menu_value(fb, vy[f], field_word(f, v), locked, e, dir * (9 - d));
-        }
-        else
-            menu_value(fb, vy[f], field_word(f, v), locked, 16, 0);
-    }
-    // The marker sits just left of the chosen value, steady while it rolls.
-    bool rolling = g->roll_t && g->roll_what == g->field;
-    if(rolling || blink_on(g))
-        updown(fb, MENU_VX - 9, vy[g->field]);
-    if(g->quit_ask)
-        gfx_text(fb, 0, 56, "Leave? A: Yes  B: No");
-    else if(note_on(g))
-        gfx_text(fb, 0, 56, g->note);
 }
 
 static void draw_custom(ClGame* g)
@@ -1297,6 +1376,45 @@ static bool paw_on(const ClGame* g)
     return t < 1200 && (t / 300) % 2 == 0; // two flashes
 }
 
+// The choices around a prompt's highlighted part, like a reel: the ones
+// before and after sit above and below it. While rolling, the reel slides
+// one place, words thinning out as they leave and filling in as they come.
+// When not rolling the caller has drawn the part inverted; when rolling it
+// has left the part out and filled its bar white.
+static void reel(uint8_t* fb, int sx, int bw, const char* const* l, unsigned n,
+                 unsigned cur, bool rolling, unsigned old, int dir, unsigned t)
+{
+    if(n < 2)
+        return;
+    if(!rolling)
+    {
+        const char* prev = l[(cur + n - 1) % n];
+        const char* next = l[(cur + 1) % n];
+        if(n > 2 || cur == 1)
+            gfx_text(fb, sx, 40, *prev ? prev : "_");
+        if(n > 2 || cur == 0)
+            gfx_text(fb, sx, 56, *next ? next : "_");
+        return;
+    }
+    int d = (int)(8 * ease[t] / 16);
+    for(int j = -2; j <= 2; j++)
+    {
+        if(n == 2 && j != 0 && j != dir)
+            continue; // two choices: just the pair, no repeats
+        int pos = j * 8 - dir * d, apos = pos < 0 ? -pos : pos;
+        if(apos >= 16)
+            continue;
+        const char* w = l[(unsigned)((int)old + (int)n * 4 + j) % n];
+        if(!*w)
+            w = "_";
+        unsigned lev = apos <= 8 ? 16u : (unsigned)(16 - apos) * 2u;
+        int y = 48 + pos;
+        gfx_text_fx(fb, sx, y, w, lev, false, 0, CL_W, 40, 48, true);
+        gfx_text_fx(fb, sx, y, w, 16, false, sx - 1, sx - 1 + bw, 48, 56, false);
+        gfx_text_fx(fb, sx, y, w, lev, false, 0, CL_W, 56, 64, true);
+    }
+}
+
 static void draw_term(ClGame* g)
 {
     uint8_t* fb = g->fb;
@@ -1322,7 +1440,7 @@ static void draw_term(ClGame* g)
     if(back)
     {
         // A thin bar on the right edge shows where the view sits.
-        int h   = (int)(rows * 8);
+        int h   = (int)(rows * 8) - 1;
         int len = h * (int)rows / (int)total;
         if(len < 3)
             len = 3;
@@ -1347,6 +1465,8 @@ static void draw_term(ClGame* g)
         gfx_text(fb, 0, 56, "A: Yes  B: No");
         return;
     }
+    // A line between the story above and the command area below.
+    gfx_fill(fb, 0, 39, CL_W, 1, 1);
     Prompt p;
     build_prompt(g, &p);
     unsigned len = (unsigned)strlen(p.text);
@@ -1368,42 +1488,9 @@ static void draw_term(ClGame* g)
     gfx_fill(fb, sx - 1, 48, bw, 8, rolling ? 1 : 2);
     if(len - off < CL_COLS && blink_on(g))
         cursor(fb, (int)(len - off) + 1, 6);
+    reel(fb, sx, bw, l, n, g->sel[g->slot], rolling, g->roll_old, g->roll_dir, g->roll_t);
     if(rolling)
-    {
-        // Slot-machine roll: the reel slides one place, words thinning out
-        // as they leave the window and filling in as they arrive.
-        int dir = g->roll_dir, d = (int)(8 * ease[g->roll_t] / 16);
-        for(int j = -2; j <= 2; j++)
-        {
-            if(n == 2 && j != 0 && j != dir)
-                continue; // two choices: just the pair, no repeats
-            int pos = j * 8 - dir * d, apos = pos < 0 ? -pos : pos;
-            if(apos >= 16)
-                continue;
-            const char* t = l[(unsigned)((int)g->roll_old + (int)n * 4 + j) % n];
-            if(!*t)
-                t = "_";
-            unsigned lev = apos <= 8 ? 16u : (unsigned)(16 - apos) * 2u;
-            int y = 48 + pos;
-            gfx_text_fx(fb, sx, y, t, lev, false, 0, CL_W, 40, 48, true);
-            gfx_text_fx(fb, sx, y, t, 16, false, sx - 1, sx - 1 + bw, 48, 56, false);
-            gfx_text_fx(fb, sx, y, t, lev, false, 0, CL_W, 56, 64, true);
-        }
         return;
-    }
-    // Neighbouring choices above and below, like a reel.
-    if(n > 1)
-    {
-        unsigned cur = g->sel[g->slot];
-        const char* prev = l[(cur + n - 1) % n];
-        const char* next = l[(cur + 1) % n];
-        if(n > 2 || cur == 1)
-        {
-            gfx_text(fb, sx, 40, *prev ? prev : "_");
-        }
-        if(n > 2 || cur == 0)
-            gfx_text(fb, sx, 56, *next ? next : "_");
-    }
     if(n && paw_on(g))
     {
         unsigned want = cl_paw(&g->world, &g->play);
@@ -1429,13 +1516,119 @@ static void draw_term(ClGame* g)
     }
 }
 
+// The ./ menu. Above the line, what the highlighted part means; below it,
+// the pretend command with the part on a reel, as in the game.
+static void draw_menu(ClGame* g)
+{
+    uint8_t* fb = g->fb;
+    char head[32];
+    const char* about;
+    bool locked = false;
+    if(g->field == 0)
+    {
+        cl_copy(head, sizeof head, firsts[g->first]);
+        if(g->first < LEVELS)
+        {
+            cl_cat(head, sizeof head, ": ");
+            cl_cat(head, sizeof head, cl_level_name(g->first));
+        }
+        about = first_about[g->first];
+    }
+    else
+    {
+        cl_copy(head, sizeof head, pick_keys[g->pick]);
+        cl_cat(head, sizeof head, ": ");
+        cl_cat(head, sizeof head, picks[g->pick]);
+        about  = pick_about[g->pick];
+        locked = pick_locked(g->pick);
+    }
+    gfx_text(fb, 0, 2, head);
+    if(locked)
+        padlock(fb, (int)strlen(head) * 6 + 3, 2, 16, 0, CL_H);
+    gfx_text(fb, 0, 14, about);
+    if(g->quit_ask)
+        gfx_text(fb, 0, 26, "Leave? A: Yes  B: No");
+    else if(note_on(g))
+        gfx_text(fb, 0, 26, g->note);
+    gfx_fill(fb, 0, 39, CL_W, 1, 1);
+    // $ ./first-key
+    const char* part[2] = {firsts[g->first], pick_keys[g->pick]};
+    unsigned parts      = g->first < LEVELS ? 2 : 1;
+    int x               = 0;
+    gfx_text(fb, x, 48, "$ ./");
+    x += 4 * 6;
+    int sx = 0, bw = 0;
+    for(unsigned i = 0; i < parts; i++)
+    {
+        if(i)
+        {
+            gfx_text(fb, x, 48, "-");
+            x += 6;
+        }
+        bool active  = i == g->field;
+        bool rolling = active && g->roll_t && g->roll_what == i;
+        if(active)
+        {
+            sx = x;
+            bw = (int)strlen(part[i]) * 6 + 1;
+        }
+        if(!rolling)
+            gfx_text(fb, x, 48, part[i]);
+        x += (int)strlen(part[i]) * 6;
+    }
+    bool rolling = g->roll_t && g->roll_what == g->field;
+    gfx_fill(fb, sx - 1, 48, bw, 8, rolling ? 1 : 2);
+    if(g->field == 0)
+        reel(fb, sx, bw, firsts, FIRSTS, g->first, rolling, g->roll_old, g->roll_dir,
+             g->roll_t);
+    else
+        reel(fb, sx, bw, pick_keys, PICKS, g->pick, rolling, g->roll_old, g->roll_dir,
+             g->roll_t);
+    if(blink_on(g))
+        gfx_fill(fb, x + 6, 48, 5, 7, 1);
+}
+
+// ./settings: four rows and Back.
+static void draw_settings(ClGame* g)
+{
+    uint8_t* fb = g->fb;
+    gfx_text(fb, 0, 0, "$ ./settings");
+    if(blink_on(g))
+        cursor(fb, 13, 0);
+    static const char* const names[SET_ROWS] = {"Sound", "Volume", "Lights", "Brightness",
+                                                "Back"};
+    const ClSettings* s = &g->set;
+    for(unsigned r = 0; r < SET_ROWS; r++)
+    {
+        int y = 10 + (int)r * 9;
+        if(r == g->set_row)
+            gfx_text(fb, 0, y, ">");
+        gfx_text(fb, 6, y, names[r]);
+        if(r == SET_SOUND || r == SET_LIGHTS)
+            gfx_text(fb, 84, y, (r == SET_SOUND ? s->sound : s->lights) ? "On" : "Off");
+        else if(r == SET_VOLUME || r == SET_BRIGHT)
+        {
+            unsigned v = r == SET_VOLUME ? s->volume : s->bright;
+            for(unsigned b = 0; b < 5; b++)
+            {
+                int bx = 84 + (int)b * 7;
+                gfx_fill(fb, bx, y + 1, 5, 6, 1);
+                if(b >= v)
+                    gfx_fill(fb, bx + 1, y + 2, 3, 4, 0);
+            }
+        }
+    }
+    gfx_fill(fb, 0, 55, CL_W, 1, 1);
+    gfx_text(fb, 0, 57, "<>: Change  B: Back");
+}
+
 static void draw_help(ClGame* g)
 {
     uint8_t* fb = g->fb;
     static const char* const names[CMDS] = {
         "ls",   "cd",        "cat", "pwd",      "ssh", "exit", "grep",
         "strings", "exiftool", "unzip", "echo", "base64", "git", "curl",
-        "nc",   "sudo",      "gcc", "./",       "wget"};
+        "nc",   "sudo",      "gcc", "./",       "wget", "nmap", "searchsploit"};
     char head[24];
     cl_copy(head, sizeof head, "Help: ");
     if(g->help_cmd < CMDS)
@@ -1465,6 +1658,9 @@ void cl_game_draw(ClGame* g)
             break;
         case SCR_CUSTOM:
             draw_custom(g);
+            break;
+        case SCR_SETTINGS:
+            draw_settings(g);
             break;
         case SCR_HELP:
             draw_help(g);

@@ -4,6 +4,7 @@ set(EXTRA_COMPONENT_DIRS
     "${POOM}/board"
     "${POOM}/drivers/button_driver"
     "${POOM}/drivers/i2c"
+    "${POOM}/drivers/ws2812"
     "${POOM}/third-party/oled"
     "${POOM}/modules/poom_sbus"
     "${POOM}/modules/poom_arduboy_display"
