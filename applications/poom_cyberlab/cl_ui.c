@@ -246,7 +246,7 @@ static void start_rain(ClGame* g, unsigned unlock)
         drop_reset(g, &r->drop[c], true);
     char banner[24];
     const char* kind = unlock == U_LSA || unlock == U_LSLA ? "New Option: "
-                       : unlock == U_PIPE                ? "New Trick: "
+                       : unlock == U_PIPE                ? "New Operator: "
                                                          : "New Command: ";
     if(strlen(kind) + strlen(cl_unlock_name(unlock)) > CL_COLS)
         kind = "New: "; // searchsploit is long
