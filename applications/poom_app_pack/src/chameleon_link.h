@@ -129,9 +129,17 @@ chameleon_link_result_t chameleon_link_send_amiibo(const char *abs_path,
  * CHAMELEON_LINK_ERR_UNSUPPORTED for a saved file this build can't send yet
  * (MIFARE Classic, 125 kHz, or an Ultralight variant it can't size).
  *
+ * When @p save is true the tag is written to the slot and committed to the
+ * Chameleon's flash (survives a reboot). When false the tag is written to the
+ * slot's working memory only, with no nickname write and no config-save, so it
+ * emulates live but is not persisted: the slot reverts to its stored contents
+ * when the Chameleon reboots. (Those two commands are the only steps that touch
+ * the Chameleon's flash; everything else is RAM.)
+ *
  * @param abs_path Full path of a POOM-saved `.nfc` tag file.
  * @param slot     Chameleon slot, 0 to 7.
- * @param nick     Slot nickname (up to 32 bytes used), may be NULL.
+ * @param nick     Slot nickname (up to 32 bytes used), may be NULL. Ignored when save is false.
+ * @param save     true to commit to flash, false for a temporary RAM-only send.
  * @param progress Optional progress callback.
  * @param cancel   Optional cancel poll.
  * @param ctx      Passed to both callbacks.
@@ -139,6 +147,7 @@ chameleon_link_result_t chameleon_link_send_amiibo(const char *abs_path,
 chameleon_link_result_t chameleon_link_send_tag(const char *abs_path,
                                                 uint8_t slot,
                                                 const char *nick,
+                                                bool save,
                                                 chameleon_link_progress_cb_t progress,
                                                 chameleon_link_cancel_cb_t cancel,
                                                 void *ctx);

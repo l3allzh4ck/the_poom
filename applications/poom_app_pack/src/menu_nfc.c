@@ -341,6 +341,9 @@ static chameleon_slot_info_t s_cham_slots[CHAMELEON_LINK_SLOT_COUNT];
 static bool s_cham_top_level = false;
 /* True while SEND A TAG was launched from the Chameleon menu (B returns there). */
 static bool s_cham_send_active = false;
+/* SEND A TAG: true saves the tag to the slot (persists), false sends it live to
+ * the slot's working memory only (non-destructive, reverts on Chameleon reboot). */
+static bool s_cham_send_commit = true;
 static char s_cham_send_path[96] = "";
 /* Path (from the SD root, e.g. "/nfc/Scan1.nfc") of the last remote-scanned tag. */
 static char s_cham_scan_path[96] = "";
@@ -6130,6 +6133,7 @@ static void menu_nfc_amiibo_send_to_chameleon_(void)
      * tags, not Amiibo; send_tag sizes the slot to the tag and reports
      * CHAMELEON_LINK_ERR_UNSUPPORTED for a file this build can't send yet. */
     result = chameleon_link_send_tag(abs_path, s_cham_slot, s_amiibo->name,
+                                     s_cham_send_commit,
                                      menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
     s_menu_nfc_scan_cancel_requested = false;
 
@@ -6142,7 +6146,9 @@ static void menu_nfc_amiibo_send_to_chameleon_(void)
     if(result == CHAMELEON_LINK_OK)
     {
         (void)snprintf(ok_line, sizeof(ok_line), "On slot %u", (unsigned)(s_cham_slot + 1U));
-        menu_nfc_set_info_return_(ok_line, "Tap Chameleon", MENU_NFC_STATE_AMIIBO_LIST);
+        menu_nfc_set_info_return_(ok_line,
+                                  s_cham_send_commit ? "Tap Chameleon" : "Live, reboot clears",
+                                  MENU_NFC_STATE_AMIIBO_LIST);
         return;
     }
     chameleon_link_result_text(result, &line1, &line2);
@@ -6164,7 +6170,9 @@ static void menu_nfc_draw_amiibo_slot_(void)
     poom_arduboy_set_cursor(40, 30);
     (void)poom_arduboy_print(slot_line);
     poom_arduboy_set_cursor(4, 42);
-    (void)poom_arduboy_print(F("Overwrites slot"));
+    (void)poom_arduboy_print(F("Mode:"));
+    poom_arduboy_set_cursor(40, 42);
+    (void)poom_arduboy_print(s_cham_send_commit ? F("< Save >") : F("< Temp >"));
     poom_arduboy_set_cursor(0, 56);
     (void)poom_arduboy_print(F("A:SEND"));
     poom_arduboy_set_cursor(72, 56);
@@ -7868,6 +7876,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                     if(menu_nfc_amiibo_ctx_acquire_())
                     {
                         s_cham_send_active = true;
+                        s_cham_send_commit = true;
                         menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_NFC_DUMP);
                         s_state = MENU_NFC_STATE_AMIIBO_LIST;
                     }
@@ -7896,14 +7905,19 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
     if(s_state == MENU_NFC_STATE_AMIIBO_SLOT)
     {
-        if((ev.button == BTN_UP) || (ev.button == BTN_RIGHT))
+        if(ev.button == BTN_UP)
         {
             s_cham_slot = (uint8_t)((s_cham_slot + 1U) % CHAMELEON_LINK_SLOT_COUNT);
         }
-        else if((ev.button == BTN_DOWN) || (ev.button == BTN_LEFT))
+        else if(ev.button == BTN_DOWN)
         {
             s_cham_slot = (uint8_t)((s_cham_slot + CHAMELEON_LINK_SLOT_COUNT - 1U) %
                                     CHAMELEON_LINK_SLOT_COUNT);
+        }
+        else if((ev.button == BTN_LEFT) || (ev.button == BTN_RIGHT))
+        {
+            /* Toggle Save (persist to the slot) vs Temp (live, non-destructive). */
+            s_cham_send_commit = !s_cham_send_commit;
         }
         else if(ev.button == BTN_A)
         {
