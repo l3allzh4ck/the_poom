@@ -230,6 +230,7 @@ static unsigned add_node(Gen* g,
     n->kind   = (uint8_t)kind;
     n->pay    = NONE;
     n->arg    = NONE;
+    n->lead   = NONE;
     n->day    = (uint8_t)(1 + pick(&g->r, 20));
     cl_copy(n->name, sizeof n->name, name);
     if(name[0] == '.')
@@ -422,7 +423,8 @@ static const char* const services[] = {"vaultd 1.4",   "gatekeep 2.1", "lanternd
                                        "tallyd 3.2",   "quayd 1.1"};
 
 static const uint8_t target_unlocks[] = {NONE,     U_EXIF, U_STRINGS, U_UNZIP,
-                                         U_BASE64, U_GIT,  U_GCC,     U_SUDO};
+                                         U_BASE64, U_GIT,  U_GCC,     U_SUDO,
+                                         U_LSA};
 
 static void shuffle(Gen* g, uint8_t* a, unsigned n)
 {
@@ -462,6 +464,39 @@ static unsigned draw(Gen* g,
     return got;
 }
 
+// Puts the logins between the gadgets. The case's shape decides where the
+// hops fall, so the route isn't laid out the same way every time.
+static void place(Gen* g,
+                  const uint8_t* mix,
+                  unsigned m,
+                  unsigned logins,
+                  uint8_t* kinds,
+                  unsigned* n)
+{
+    bool cut[12] = {false};
+    if(logins > m)
+        logins = m;
+    for(unsigned k = 0; k < logins; k++)
+    {
+        unsigned at;
+        if(g->w->shape == SH_EARLY)
+            at = k; // hop out fast, then dig on the far box
+        else if(g->w->shape == SH_LATE)
+            at = m - 1 - k; // dig at home, then hop
+        else
+            do
+                at = pick(&g->r, m);
+            while(cut[at]);
+        cut[at] = true;
+    }
+    for(unsigned i = 0; i < m; i++)
+    {
+        if(cut[i])
+            kinds[(*n)++] = S_LOGIN;
+        kinds[(*n)++] = mix[i];
+    }
+}
+
 static void plan(Gen* g, uint8_t* kinds, unsigned* count, bool* enc_var)
 {
     ClWorld* w = g->w;
@@ -483,52 +518,37 @@ static void plan(Gen* g, uint8_t* kinds, unsigned* count, bool* enc_var)
             break;
         case LV_BEGIN:
         {
-            unsigned got = draw(g, beg, sizeof beg, 3, a, false);
-            unsigned at  = 1 + pick(&g->r, got > 1 ? got - 1 : 1);
-            for(unsigned i = 0; i < got; i++)
-            {
-                if(i == at)
-                    kinds[n++] = S_LOGIN;
-                kinds[n++] = a[i];
-            }
-            if(got <= at)
-                kinds[n++] = S_LOGIN;
+            // 2 to 4 tools and 1 or 2 hops (2 or 3 boxes).
+            unsigned got = draw(g, beg, sizeof beg, 2 + pick(&g->r, 3), a, false);
+            unsigned logins = got >= 3 && pick(&g->r, 2) ? 2 : 1;
+            place(g, a, got, logins, kinds, &n);
             break;
         }
         case LV_INTER:
         case LV_ADV:
         case LV_FSOC:
         {
-            unsigned got_mid = draw(g, mid, sizeof mid, 3, a, *enc_var);
-            unsigned got_beg = draw(g, beg, sizeof beg, 1, b, *enc_var);
-            uint8_t mix[10];
+            unsigned got_mid = draw(g, mid, sizeof mid, w->level == LV_INTER ? 2 + pick(&g->r, 2) : 3,
+                                    a, *enc_var);
+            unsigned got_beg = draw(g, beg, sizeof beg, 1 + pick(&g->r, 2), b, *enc_var);
+            uint8_t mix[12];
             unsigned m = 0;
             for(unsigned i = 0; i < got_mid; i++)
                 mix[m++] = a[i];
             for(unsigned i = 0; i < got_beg; i++)
                 mix[m++] = b[i];
+            // Advanced adds root or a download now and then, but not every
+            // case ends the same way.
             if(w->level >= LV_ADV)
             {
-                if(w->target_kind != T_ROOT)
+                if(w->target_kind != T_ROOT && pick(&g->r, 5) < 3)
                     mix[m++] = S_SUDO;
-                else
+                else if(w->target_kind == T_ROOT && pick(&g->r, 2))
                     mix[m++] = S_WGET;
             }
             shuffle(g, mix, m);
             unsigned logins = w->level >= LV_ADV ? 2 + pick(&g->r, 2) : 2;
-            unsigned every  = m / logins;
-            if(!every)
-                every = 1;
-            unsigned placed = 0;
-            for(unsigned i = 0; i < m; i++)
-            {
-                kinds[n++] = mix[i];
-                if(placed < logins && (i + 1) % every == 0 && i + 1 < m)
-                {
-                    kinds[n++] = S_LOGIN;
-                    placed++;
-                }
-            }
+            place(g, mix, m, logins, kinds, &n);
             break;
         }
     }
@@ -555,18 +575,30 @@ static void plan(Gen* g, uint8_t* kinds, unsigned* count, bool* enc_var)
         kinds[n++] = S_NOTE;
     // F Society: every way into a new box is found by scanning it and
     // looking up what runs there.
+    // Most hops, and always at least one, need a scan; the rest are
+    // plain logins lying around.
     if(w->level == LV_FSOC)
+    {
+        unsigned hops = 0;
+        for(unsigned i = 0; i < n; i++)
+            hops += kinds[i] == S_LOGIN;
+        unsigned must = pick(&g->r, hops ? hops : 1), hop = 0;
         for(unsigned i = 0; i < n && n < MAX_STEPS + 3; i++)
             if(kinds[i] == S_LOGIN)
             {
+                bool scan = hop == must || pick(&g->r, 3) != 0;
+                hop++;
+                if(!scan)
+                    continue;
                 memmove(&kinds[i + 1], &kinds[i], n - i);
                 kinds[i]     = S_SCAN;
                 kinds[i + 1] = S_EXPLOIT;
                 n++;
                 i++;
             }
+    }
     // Keep within limits: drop middle gadgets that don't follow a login.
-    unsigned room = MAX_STEPS - (w->target_kind == T_ENC ? 1u : 0u);
+    unsigned room = MAX_STEPS - (w->target_kind == T_ENC && !w->local_decoder ? 1u : 0u);
     while(n > room)
     {
         unsigned drop = 0;
@@ -581,7 +613,7 @@ static void plan(Gen* g, uint8_t* kinds, unsigned* count, bool* enc_var)
         memmove(&kinds[drop], &kinds[drop + 1], n - drop - 1);
         n--;
     }
-    if(w->target_kind == T_ENC)
+    if(w->target_kind == T_ENC && !w->local_decoder)
         kinds[n++] = S_WGET; // fetches the decoder source
     *count = n;
 }
@@ -765,9 +797,14 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         {T_PLAIN, T_PLAIN}, {T_IMG, T_BIN}, {T_B64, T_GIT}, {T_ENC, T_ROOT},
         {T_ENC, T_ROOT}};
     w->target_kind = targets[w->level][pick(&g->r, 2)];
-    if(w->level == LV_BEGIN && pick(&g->r, 3) == 0)
-        w->target_kind = T_ZIP;
+    if(w->level == LV_BEGIN)
+    {
+        static const uint8_t beg_targets[] = {T_IMG, T_BIN, T_ZIP, T_HIDE};
+        w->target_kind = beg_targets[pick(&g->r, 4)];
+    }
     w->target_unlock = target_unlocks[w->target_kind];
+    w->shape         = (uint8_t)(w->level == LV_NOOB ? SH_SPREAD : pick(&g->r, SHAPES));
+    w->local_decoder = w->target_kind == T_ENC && pick(&g->r, 2);
 
     // Boxes: your foothold, then one per login.
     uint8_t kinds[MAX_STEPS + 8];
@@ -996,9 +1033,17 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         else
         {
             unsigned cand[MAX_STEPS], m = 0;
-            for(unsigned i = 1; i + 1 < n; i++)
-                if(w->step[i].dir != NONE && w->step[i].kind != S_LOGIN)
-                    cand[m++] = i;
+            // A return trip: the target sits back on the first box, and
+            // its tool is out on the far one.
+            if(w->shape == SH_BACK && w->nboxes > 1)
+                for(unsigned i = 0; i + 1 < n; i++)
+                    if(w->step[i].dir != NONE && w->step[i].box == 0 &&
+                       w->step[i].kind != S_LOGIN)
+                        cand[m++] = i;
+            if(!m)
+                for(unsigned i = 1; i + 1 < n; i++)
+                    if(w->step[i].dir != NONE && w->step[i].kind != S_LOGIN)
+                        cand[m++] = i;
             if(!m)
                 cand[m++] = 0;
             unsigned k = cand[pick(&g->r, m)];
@@ -1044,6 +1089,22 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
             case T_ENC:
                 name_with(nm, sizeof nm, base, ".enc");
                 w->target = (uint8_t)add_node(g, tbox, tdir, N_ENC, nm);
+                if(w->local_decoder)
+                {
+                    // Someone left the decoder's source right beside it.
+                    unsigned src = add_node(g, tbox, tdir, N_SRC, "decoder.c");
+                    unsigned exe = add_node(g, tbox, NONE, N_EXE, "decoder");
+                    if(src != NONE && exe != NONE)
+                    {
+                        text(&w->node[src], "// decoder.c: run", "// ./decoder FILE", NULL);
+                        w->node[exe].flags |= NF_REMOTE;
+                        w->node[src].arg = (uint8_t)exe;
+                    }
+                }
+                break;
+            case T_HIDE:
+                name_with(nm, sizeof nm, ".", base);
+                w->target = (uint8_t)add_node(g, tbox, tdir, N_TEXT, nm);
                 break;
             case T_GIT:
             {
@@ -1185,12 +1246,16 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
 
     // Decoys: extra folders and harmless files.
     static const uint8_t decoys[LEVELS] = {1, 3, 4, 5, 5};
+    uint8_t spare[MAX_BOXES][6];
+    unsigned nspare[MAX_BOXES] = {0};
     for(unsigned b = 0; b < w->nboxes; b++)
         for(unsigned k = 0; k < decoys[w->level]; k++)
         {
             unsigned d = new_dir(g, b, max_depth);
             if(d == NONE)
                 break;
+            if(nspare[b] < 6)
+                spare[b][nspare[b]++] = (uint8_t)d;
             filler(g, b, d);
             if(w->level >= LV_INTER && pick(&g->r, 2))
                 filler(g, b, d);
@@ -1198,4 +1263,92 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
     for(unsigned i = 0; i < n; i++)
         if(w->step[i].dir != NONE && pick(&g->r, 2))
             filler(g, w->step[i].box, w->step[i].dir);
+    if(w->level == LV_NOOB)
+        return;
+
+    // A second way into a box: a spare copy of one login, somewhere else.
+    if(pick(&g->r, 10) < (w->level == LV_BEGIN ? 4u : 7u))
+    {
+        unsigned cand[MAX_STEPS], m = 0;
+        for(unsigned i = 0; i < n; i++)
+            if(w->step[i].kind == S_LOGIN && nspare[w->step[i].box])
+                cand[m++] = i;
+        if(m)
+        {
+            const ClStep* s = &w->step[cand[pick(&g->r, m)]];
+            unsigned sb     = s->box;
+            unsigned d      = spare[sb][pick(&g->r, nspare[sb])];
+            unsigned alt    = add_pay(g, w->pay[s->pay].step);
+            if(alt != NONE)
+            {
+                w->pay[alt] = w->pay[s->pay];
+                unsigned f;
+                if(w->level == LV_BEGIN)
+                    f = add_node(g, sb, d, N_TEXT, "spare_key.txt");
+                else
+                {
+                    // Found with grep: the word admin is always offered.
+                    f = add_node(g, sb, d, N_LOG, "auth.log");
+                    if(f != NONE)
+                        w->node[f].arg = (uint8_t)decoy;
+                }
+                if(f != NONE)
+                    w->node[f].pay = (uint8_t)alt;
+            }
+        }
+    }
+
+    // False leads: an old login that no longer works, or a note that
+    // sends you to a folder with nothing in it.
+    unsigned leads = w->level == LV_BEGIN ? 1 : 2;
+    for(unsigned k = 0; k < leads; k++)
+    {
+        unsigned b = pick(&g->r, w->nboxes);
+        if(!nspare[b])
+            continue;
+        unsigned d = spare[b][pick(&g->r, nspare[b])];
+        if(w->nboxes > 1 && w->nstale < 2 && pick(&g->r, 2))
+        {
+            // Same box name as a real one, but an old user and port.
+            unsigned to = 1 + pick(&g->r, w->nboxes - 1);
+            char num[8];
+            unsigned port = w->box[to].port + 1 + pick(&g->r, 9);
+            cl_num(num, sizeof num, port, 1);
+            char* l = w->stale[w->nstale];
+            cl_copy(l, sizeof w->stale[0], "-p ");
+            cl_cat(l, sizeof w->stale[0], num);
+            cl_cat(l, sizeof w->stale[0], " ");
+            const char* u = users[pick(&g->r, 8)];
+            if(!strcmp(u, w->box[to].user))
+                u = "old";
+            cl_cat(l, sizeof w->stale[0], u);
+            cl_cat(l, sizeof w->stale[0], "@");
+            cl_cat(l, sizeof w->stale[0], w->box[to].host);
+            static const char* const names[] = {"creds.bak", "old_login.txt",
+                                                ".login.old"};
+            unsigned f = add_node(g, b, d, N_TEXT, names[pick(&g->r, 3)]);
+            if(f != NONE)
+            {
+                char line[24];
+                cl_copy(line, sizeof line, "ssh ");
+                cl_cat(line, sizeof line, l);
+                text(&w->node[f], "Login, still good?", line, NULL);
+                w->node[f].lead = w->nstale;
+                w->nstale++;
+            }
+            continue;
+        }
+        // A note pointing at another empty folder on the same box.
+        if(nspare[b] < 2)
+            continue;
+        unsigned to = spare[b][pick(&g->r, nspare[b])];
+        if(to == d)
+            continue;
+        char path[40];
+        cl_path(w, to, path, sizeof path);
+        static const char* const names[] = {"moved.txt", "where.txt", "tip.txt"};
+        unsigned f = add_node(g, b, d, N_TEXT, names[pick(&g->r, 3)]);
+        if(f != NONE)
+            text(&w->node[f], "Moved the files to", path, NULL);
+    }
 }

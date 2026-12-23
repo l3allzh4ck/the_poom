@@ -79,13 +79,16 @@ static void advice(const ClWorld* w,
         static const char* const how[] = {
             "cat it",           "exiftool it",      "strings it",
             "unzip it, then cat", "base64 -d it",   "git log, git show",
-            "wget the decoder there, gcc, ./decoder", "sudo -l, sudo cat"};
+            "wget the decoder there, gcc, ./decoder", "sudo -l, sudo cat",
+            "ls -a, then cat it"};
         if(!exact)
         {
             cl_copy(buf, size, "Decode the target.");
             return;
         }
-        cl_copy(buf, size, how[w->target_kind]);
+        cl_copy(buf, size, w->target_kind == T_ENC && w->local_decoder
+                               ? "gcc decoder.c, ./decoder"
+                               : how[w->target_kind]);
         cl_cat(buf, size, " in ");
         cl_cat(buf, size, path);
         return;

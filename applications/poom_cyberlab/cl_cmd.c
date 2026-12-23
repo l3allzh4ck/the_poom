@@ -142,7 +142,8 @@ enum
     LS_PLAIN,
     LS_A,
     LS_LA,
-    DIR_PATH // + payload index
+    STALE_LOGIN, // + stale login index
+    DIR_PATH = STALE_LOGIN + 2 // + payload index
 };
 
 static void commands(const ClWorld* w, const ClPlay* p, Opts* o)
@@ -227,6 +228,9 @@ static void build(const ClWorld* w,
             for(unsigned b = 0; b < w->nboxes; b++)
                 if(w->box[b].known && b != p->box && b)
                     opt(o, w->box[b].login, b);
+            for(unsigned i = 0; i < w->nstale; i++)
+                if(w->stale_known >> i & 1u)
+                    opt(o, w->stale[i], STALE_LOGIN + i);
             return;
         case C_GREP:
             if(slot == 1)
@@ -494,7 +498,7 @@ static void reveal(const ClWorld* w, ClPlay* p, Out* o, unsigned pay)
                 break;
         }
     }
-    p->seen_pay |= (uint16_t)(1u << pay);
+    p->seen_pay |= 1u << pay;
     if(y->step + 1u > p->progress)
     {
         p->progress       = (uint8_t)(y->step + 1);
@@ -569,6 +573,8 @@ static void cat_file(ClWorld* w, ClPlay* p, Out* o, unsigned i, bool root)
     {
         case N_TEXT:
         case N_SRC:
+            if(n->lead != NONE && n->lead < 8)
+                w->stale_known |= (uint8_t)(1u << n->lead);
             if(n->pay != NONE)
                 reveal(w, p, o, n->pay);
             else
@@ -817,6 +823,14 @@ unsigned cl_run(ClWorld* w,
             }
             break;
         case C_SSH:
+            if(a >= STALE_LOGIN && a < STALE_LOGIN + 2)
+            {
+                // A false lead: the login was changed.
+                put(&o, "Permission denied,");
+                put(&o, "please try again.");
+                put(&o, "That login is dead.");
+                break;
+            }
             if(p->depth < MAX_BOXES)
                 p->stack[p->depth++] = p->box;
             p->box         = (uint8_t)a;

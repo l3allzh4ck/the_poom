@@ -126,7 +126,7 @@ enum
     NONE        = 0xFF,
     MAX_BOXES   = 4,
     MAX_NODES   = 96,
-    MAX_PAYS    = 14,
+    MAX_PAYS    = 20,
     MAX_RES     = 16,
     MAX_STEPS   = 12,
     PAY_LINES   = 6,
@@ -168,8 +168,19 @@ typedef enum
     T_B64,
     T_GIT,
     T_ENC,
-    T_ROOT
+    T_ROOT,
+    T_HIDE // a dotfile, needs ls -a
 } ClTarget;
+
+// How a case's route is laid out.
+typedef enum
+{
+    SH_SPREAD, // hops anywhere along the way
+    SH_EARLY,  // hop out fast, then dig on the far box
+    SH_LATE,   // dig on the foothold, then hop
+    SH_BACK,   // the target waits back on the first box
+    SHAPES
+} ClShape;
 
 // A payload is what a step hides: text plus the facts it teaches.
 typedef enum
@@ -199,6 +210,7 @@ typedef struct
     uint8_t day;  // shown by ls -la
     uint8_t pay;  // payload index or NONE
     uint8_t n;    // what cat shows when no payload is attached
+    uint8_t lead; // stale login this file tells you about, or NONE
     ClLine line[4];
 } ClNode;
 
@@ -259,6 +271,11 @@ typedef struct
     ClStep step[MAX_STEPS];
     uint8_t target_unlock, target_kind, kit_of[UNLOCKS];
     uint32_t start_unlocks;
+    uint8_t shape;      // ClShape
+    bool local_decoder; // T_ENC: decoder.c waits beside the target
+    // False leads: old logins that no longer work.
+    uint8_t nstale, stale_known; // stale_known: bit per stale login
+    char stale[2][24];
 } ClWorld;
 
 // What the player has done so far in a case.
@@ -268,7 +285,7 @@ typedef struct
     uint8_t box, cwd[MAX_BOXES];
     uint8_t stack[MAX_BOXES], depth;
     uint8_t progress;  // payloads seen, in chain order
-    uint16_t seen_pay; // bit per payload
+    uint32_t seen_pay; // bit per payload
     bool sudo_known, won, target_seen, target_told, progressed;
     uint16_t commands;
     uint8_t since_progress, visited;

@@ -1,4 +1,4 @@
-# CyberLab v0.7.3: terminal edition
+# CyberLab v0.7.4: terminal edition
 
 A fictional, offline Red Team training game for the POOM. Everything you
 "hack" is made up and lives in memory: no real network, box or radio is
@@ -97,16 +97,35 @@ is built so far.
 | Level | New commands (from kits) | Boxes | Contact |
 | --- | --- | --- | --- |
 | Cyber Noob | ls, cd, cat, pwd at start, ssh from a kit | 2 | says the next step |
-| Beginner | ls -a, grep, strings, exiftool, unzip, echo | 2 | nudges when stuck |
+| Beginner | ls -a, grep, strings, exiftool, unzip, echo | 2-3 | nudges when stuck |
 | Intermediate | ls -la, pipes, base64 -d, git, curl -I, nc | 3 | vague hints |
 | Advanced | sudo -l / sudo, gcc and ./program, wget | 3-4 | brief only |
 | F Society | nmap, searchsploit | 3-4 | brief only |
 
 In the menu the levels are alpha (Cyber Noob) to delta (Advanced), and echo
-is F Society. F Society builds on Advanced: each new box has to be scanned
-with `nmap` to see its ports and service versions, and `searchsploit` on a
+is F Society. F Society builds on Advanced: most new boxes have to be scanned
+with `nmap` to see their ports and service versions, and `searchsploit` on a
 version shows the known hole that gets you in. The targets are invented
 companies, and the scans and exploits are only game text.
+
+## How cases vary
+
+Every case is built fresh from a seed, so no two runs follow the same route.
+From Beginner up:
+
+- **Route shape:** the hops between boxes can come early, late or anywhere,
+  and in a return trip the target waits back on the first box.
+- **Tools:** each case draws a different handful of its level's tools, in a
+  different order.
+- **Two ways in:** some boxes have a spare login hidden somewhere else, like
+  a line in `auth.log` that `grep admin` finds.
+- **False leads:** old logins that fail at `ssh`, and notes that point at
+  folders with nothing useful in them.
+- **Endings:** Advanced and F Society targets are root-only or encrypted. The
+  decoder is downloaded with `wget` in some cases and left beside the file in
+  others, and F Society needs a scan for most hops, not all.
+
+Cyber Noob keeps one simple route, since it's the tutorial.
 
 ## Code layout
 
@@ -132,12 +151,15 @@ FLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined"
 cc $FLAGS $SRC tests/walk.c tests/test_engine.c -o /tmp/cl_engine && /tmp/cl_engine
 cc $FLAGS $SRC tests/walk.c tests/test_ui.c -o /tmp/cl_ui && /tmp/cl_ui 250
 cc $FLAGS $SRC tests/test_fuzz.c -o /tmp/cl_fuzz && /tmp/cl_fuzz 400
+cc $FLAGS $SRC tests/walk.c tests/test_variety.c -o /tmp/cl_var && /tmp/cl_var
 ```
 
 - `test_engine` solves 3,000 cases per level with a walkthrough bot.
   `/tmp/cl_engine LEVEL SEED` prints one solve step by step.
 - `test_ui` plays whole cases through the button handler only.
 - `test_fuzz` mashes random buttons and checks nothing breaks.
+- `test_variety` checks spare logins work, old logins fail, and every
+  route shape turns up.
 
 `tests/play.c` is a text preview: one key per line (w/s/a/d, x for A,
 h for hold A, b for B, q to quit), and it prints the screen.
@@ -155,7 +177,7 @@ The OLED runs at 400 kHz in CyberLab for smoother drawing. Hold Down while
 it starts to keep the normal 100 kHz.
 
 The version is set in `standalone/CMakeLists.txt` (`PROJECT_VER`). Name each
-built file after it, like `cyberlab-v0.7.3.bin`.
+built file after it, like `cyberlab-v0.7.4.bin`.
 
 Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
 GAME SLOT → LOAD NEW BIN**. Leave from the main menu with B, then A, or run `exit`. The POOM restarts

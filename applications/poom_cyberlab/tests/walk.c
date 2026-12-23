@@ -249,6 +249,7 @@ bool walk_solve(Walker* k)
     switch(w->target_kind)
     {
         case T_PLAIN:
+        case T_HIDE:
             walk_do(k, "cat", t->name, NULL, NULL);
             break;
         case T_ROOT:
