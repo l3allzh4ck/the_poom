@@ -15,12 +15,13 @@ enum
 };
 
 static const char* const categories[CATEGORIES] = {
-    "General Skills", "Cryptography", "Forensics", "Web", "Reversing"};
+    "General Skills", "Cryptography", "Forensics", "Web Exploitation",
+    "Reverse Engineering"};
 
 // What the Category field rolls through.
-static const char* const picks[PICKS] = {"Mixed",     "General Skills", "Cryptography",
-                                         "Forensics", "Web",            "Reversing",
-                                         "Custom"};
+static const char* const picks[PICKS] = {
+    "Mixed",     "General Skills",   "Cryptography",        "Forensics",
+    "Web Exploitation", "Reverse Engineering", "Custom"};
 enum
 {
     PICK_CUSTOM    = PICKS - 1,
@@ -1327,12 +1328,19 @@ static void draw_custom(ClGame* g)
             gfx_text(fb, 6, y, "Start");
             continue;
         }
-        char row[24];
-        cl_copy(row, sizeof row, g->cust_mask >> i & 1u ? "[x] " : "[ ] ");
-        cl_cat(row, sizeof row, categories[i]);
-        gfx_text(fb, 6, y, row);
+        // A small tick box (or a padlock) keeps room for long names.
         if(cat_locked(i))
-            padlock(fb, CL_W - 6, y, 16, 0, CL_H);
+            padlock(fb, 6, y, 16, 0, CL_H);
+        else
+        {
+            gfx_fill(fb, 6, y + 1, 5, 1, 1);
+            gfx_fill(fb, 6, y + 5, 5, 1, 1);
+            gfx_fill(fb, 6, y + 1, 1, 5, 1);
+            gfx_fill(fb, 10, y + 1, 1, 5, 1);
+            if(g->cust_mask >> i & 1u)
+                gfx_fill(fb, 7, y + 2, 3, 3, 1);
+        }
+        gfx_text(fb, 13, y, categories[i]);
     }
     gfx_text(fb, 0, 56, note_on(g) ? g->note : "A: Toggle  B: Back");
 }
@@ -1555,15 +1563,20 @@ static void draw_menu(ClGame* g)
     else
     {
         cl_copy(head, sizeof head, pick_keys[g->pick]);
-        cl_cat(head, sizeof head, ": ");
+        cl_cat(head, sizeof head,
+               strlen(picks[g->pick]) + 3 > CL_COLS ? ":" : ": ");
         cl_cat(head, sizeof head, picks[g->pick]);
         about  = pick_about[g->pick];
         locked = pick_locked(g->pick);
     }
     gfx_text(fb, 0, 2, head);
-    if(locked)
-        padlock(fb, (int)strlen(head) * 6 + 3, 2, 16, 0, CL_H);
     gfx_text(fb, 0, 14, about);
+    // The padlock goes after the name, or after the line below when a
+    // long name fills the row.
+    if(locked && strlen(head) * 6 + 8 <= CL_W)
+        padlock(fb, (int)strlen(head) * 6 + 3, 2, 16, 0, CL_H);
+    else if(locked)
+        padlock(fb, (int)strlen(about) * 6 + 3, 14, 16, 0, CL_H);
     if(g->quit_ask)
         gfx_text(fb, 0, 26, "Leave? A: Yes  B: No");
     else if(note_on(g))

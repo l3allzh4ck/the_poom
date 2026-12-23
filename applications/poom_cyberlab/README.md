@@ -32,7 +32,7 @@ The first part also rolls to `settings` and `exit`. Categories are
 1 Mixed, 2 General Skills, 3 Cryptography, 4 Forensics, 5 Web Exploitation,
 6 Reverse Engineering and 7 Custom. Only General Skills is built so far, so
 3 to 6 show a padlock and say "Coming soon.", and Mixed and Custom play
-General Skills cases. Custom opens a checklist with [x]/[ ] beside each category:
+General Skills cases. Custom opens a checklist with a tick box beside each category:
 A ticks or unticks the highlighted one, A on Start begins, B goes back.
 
 ## Settings
