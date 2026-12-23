@@ -5,7 +5,7 @@
 
 enum
 {
-    CATEGORIES = 5,
+    CATEGORIES = 4,
     PICKS      = CATEGORIES + 2, // Mixed, the categories, Custom
     RAIN_COLS  = 32,
     RAIN_ROWS  = 11,

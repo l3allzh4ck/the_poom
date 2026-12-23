@@ -1,4 +1,4 @@
-# CyberLab v0.7.4: terminal edition
+# CyberLab v0.7.5: terminal edition
 
 A fictional, offline Red Team training game for the POOM. Everything you
 "hack" is made up and lives in memory: no real network, box or radio is
@@ -29,11 +29,11 @@ $ ./bravo-2
 - **A** runs it from either part. **B** asks "Leave? A: Yes  B: No".
 
 The first part also rolls to `settings` and `exit`. Categories are
-1 Mixed, 2 General Skills, 3 Cryptography, 4 Forensics, 5 Web Exploitation,
-6 Reverse Engineering and 7 Custom. Only General Skills is built so far, so
-3 to 6 show a padlock and say "Coming soon.", and Mixed and Custom play
-General Skills cases. Custom opens a checklist with a tick box beside each category:
-A ticks or unticks the highlighted one, A on Start begins, B goes back.
+1 Mixed, 2 General Skills, 3 Cryptography, 4 Forensics, 5 Reverse Engineering
+and 6 Custom. General Skills and Forensics are built. 3 and 5 show a padlock
+and say "Coming soon.", and Mixed and Custom pick from the built ones. Custom
+opens a checklist with a tick box beside each category: A ticks or unticks
+the highlighted one, A on Start begins, B goes back.
 
 ## Settings
 
@@ -88,6 +88,25 @@ contents are the "flag". Later levels let you find the target before you
 have the tool to read it. The win screen then paints a white rabbit out of
 the rain (original art in `rabbit_art.h`), "Case Complete" lands on white
 bars beside it, and the rain drains away.
+
+## Forensics
+
+You're on a laptop seized from the attacker. A short look round with `ls`
+and `cd` finds the evidence, then each file gives up one layer: a piece of
+the story and the way to the next file. The last layer shows what they
+took. There's no ssh: it all happens on the one machine.
+
+| Level | Tools it adds (from kits) |
+| --- | --- |
+| Cyber Noob | exiftool on a photo, strings on a note |
+| Beginner | file (a "photo" that's really a zip), unzip, strings piped into grep |
+| Intermediate | xxd to fix a wiped picture header, base64 -d, binwalk -e |
+| Advanced | tshark with the right filter, fls and icat for a deleted file |
+| F Society | longer chains that mix all of them |
+
+Red herrings are files whose names lie, like a `.jpg` that's only text, and
+tools that find nothing on the wrong file. Each run picks different layers
+in a different order.
 
 ## Categories and levels
 
@@ -177,7 +196,7 @@ The OLED runs at 400 kHz in CyberLab for smoother drawing. Hold Down while
 it starts to keep the normal 100 kHz.
 
 The version is set in `standalone/CMakeLists.txt` (`PROJECT_VER`). Name each
-built file after it, like `cyberlab-v0.7.4.bin`.
+built file after it, like `cyberlab-v0.7.5.bin`.
 
 Copy only `build/slot/cyberlab.bin` to the SD card and pick **THE GAMER →
 GAME SLOT → LOAD NEW BIN**. Leave from the main menu with B, then A, or run `exit`. The POOM restarts

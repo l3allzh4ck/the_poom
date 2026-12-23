@@ -14,7 +14,8 @@ int main(int argc, char** argv)
         k.w = &w;
         k.verbose = true;
         k.use_paths = argc > 3;
-        cl_generate(&w, (unsigned)atoi(argv[1]), (uint32_t)strtoul(argv[2], 0, 10));
+        cl_generate_in(&w, argc > 4 ? (unsigned)atoi(argv[4]) : CAT_GENERAL,
+                       (unsigned)atoi(argv[1]), (uint32_t)strtoul(argv[2], 0, 10));
         cl_begin(&w, &k.p);
         printf("level %d target %d steps:", w.level, w.target_kind);
         for(unsigned i = 0; i < w.nsteps; i++) printf(" %d", w.step[i].kind);
@@ -24,6 +25,7 @@ int main(int argc, char** argv)
         return !ok;
     }
     unsigned fails = 0;
+    for(unsigned cat = 0; cat < CAT_BUILT; cat++)
     for(unsigned lv = 0; lv < LEVELS; lv++)
     {
         unsigned bad = 0, total = 0;
@@ -33,12 +35,12 @@ int main(int argc, char** argv)
             memset(&k, 0, sizeof k);
             k.w = &w;
             k.use_paths = s & 1;
-            cl_generate(&w, lv, s * 2654435761u);
+            cl_generate_in(&w, cat, lv, s * 2654435761u);
             cl_begin(&w, &k.p);
             if(!walk_solve(&k)) { if(bad < 3) printf("fail lv %u seed %u\n", lv, s * 2654435761u); bad++; }
             total += k.steps;
         }
-        printf("level %u: %u failed, avg %u cmds\n", lv, bad, total / 3000);
+        printf("%s level %u: %u failed, avg %u cmds\n", cat ? "forensics" : "general  ", lv, bad, total / 3000);
         fails += bad;
     }
     return fails != 0;

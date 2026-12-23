@@ -7,16 +7,19 @@
 static const char* const labels[CMDS] = {
     "ls",   "cd",        "cat", "pwd",     "ssh", "exit", "grep",
     "strings", "exiftool", "unzip", "echo", "base64 -d", "git", "curl -I",
-    "nc",   "sudo",      "gcc", "./",      "wget", "nmap", "searchsploit"};
+    "nc",   "sudo",      "gcc", "./",      "wget", "nmap", "searchsploit",
+    "file", "xxd",       "binwalk", "tshark -r", "fls", "icat"};
 static const uint8_t cmd_unlock[CMDS] = {
     U_LS,   U_CD,     U_CAT,    U_PWD, U_SSH, U_SSH, U_GREP,
     U_STRINGS, U_EXIF, U_UNZIP, U_ECHO, U_BASE64, U_GIT, U_CURL,
-    U_NC,   U_SUDO,   U_GCC,    U_GCC, U_WGET, U_NMAP, U_SPLOIT};
+    U_NC,   U_SUDO,   U_GCC,    U_GCC, U_WGET, U_NMAP, U_SPLOIT,
+    U_FILE, U_XXD,    U_BINWALK, U_TSHARK, U_TSK, U_TSK};
 
 static const char* const unlock_names[UNLOCKS] = {
     "ls",    "cd",    "cat",    "pwd",    "ssh",  "ls -a", "grep",
     "strings", "exiftool", "unzip", "echo", "ls -la", "pipe |", "base64",
-    "git",   "curl",  "nc",     "sudo",   "gcc",  "wget", "nmap", "searchsploit"};
+    "git",   "curl",  "nc",     "sudo",   "gcc",  "wget", "nmap", "searchsploit",
+    "file",  "xxd",   "binwalk", "tshark", "fls/icat"};
 static const char* const unlock_info[UNLOCKS] = {
     "Lists files",          "Changes folder",      "Prints a file",
     "Shows where you are",  "Logs into a box",     "Shows hidden files",
@@ -25,7 +28,8 @@ static const char* const unlock_info[UNLOCKS] = {
     "Feeds one cmd to next", "Decodes base64",     "Reads repo history",
     "Reads web headers",    "Talks to a service",  "Runs as root",
     "Compiles C code",      "Downloads a file",    "Lists a box's ports",
-    "Finds known exploits"};
+    "Finds known exploits", "Tells a file's type", "Shows and fixes bytes",
+    "Finds files in files", "Filters a capture",  "Undeletes files"};
 
 static const char* const help[CMDS][4] = {
     {"ls [OPTION]", "Lists files here.", "-a adds hidden ones.", "E.g. ls -a"},
@@ -48,7 +52,13 @@ static const char* const help[CMDS][4] = {
     {"./PROGRAM FILE", "Runs a program in", "this folder.", "E.g. ./decoder x"},
     {"wget URL", "Downloads a file", "into this folder.", "E.g. wget http://x"},
     {"nmap HOST", "Lists the open ports", "and what runs on", "them. E.g. nmap vault"},
-    {"searchsploit NAME", "Looks a service and", "version up in a list", "of known holes."}};
+    {"searchsploit NAME", "Looks a service and", "version up in a list", "of known holes."},
+    {"file FILE", "Says what a file", "really is, whatever", "its name claims."},
+    {"xxd -l 16 / -r FILE", "-l 16 shows the first", "bytes in hex. -r", "writes a fixed dump."},
+    {"binwalk [-e] FILE", "Finds files hidden", "inside a file. -e", "pulls them out."},
+    {"tshark -r F -Y PROTO", "Reads a capture and", "shows one kind of", "traffic, like ftp."},
+    {"fls IMAGE", "Lists files in a", "disk image, even", "deleted ones (*)."},
+    {"icat IMAGE INODE", "Prints a file from a", "disk image by its", "number, deleted too."}};
 
 const char* cl_help(unsigned cmd, unsigned line)
 {
@@ -142,9 +152,15 @@ enum
     LS_PLAIN,
     LS_A,
     LS_LA,
+    MODE_VIEW,
+    MODE_FIX,
+    INODE_DUD,
     STALE_LOGIN, // + stale login index
     DIR_PATH = STALE_LOGIN + 2 // + payload index
 };
+
+// Capture filters tshark offers, by name.
+static const char* const filters[4] = {"-Y dns", "-Y http", "-Y ftp", "-Y smb"};
 
 static void commands(const ClWorld* w, const ClPlay* p, Opts* o)
 {
@@ -298,6 +314,46 @@ static void build(const ClWorld* w,
                     opt(o, w->res[r].label, r);
             return;
         }
+        case C_FILE:
+        case C_FLS:
+            files(w, p, o, false);
+            return;
+        case C_XXD:
+        case C_BINWALK:
+            if(slot == 1)
+            {
+                if(cmd == C_XXD)
+                {
+                    opt(o, "-l 16", MODE_VIEW);
+                    opt(o, "-r", MODE_FIX);
+                }
+                else
+                {
+                    opt(o, "", MODE_VIEW);
+                    opt(o, "-e", MODE_FIX);
+                }
+            }
+            else
+                files(w, p, o, false);
+            return;
+        case C_TSHARK:
+            if(slot == 1)
+                files(w, p, o, false);
+            else
+                for(unsigned i = 0; i < 4; i++)
+                    opt(o, filters[i], i);
+            return;
+        case C_ICAT:
+            if(slot == 1)
+                files(w, p, o, false);
+            else
+            {
+                opt(o, "3", INODE_DUD);
+                for(unsigned r = 0; r < w->nres; r++)
+                    if(w->res[r].known && w->res[r].kind == R_INODE)
+                        opt(o, w->res[r].label, r);
+            }
+            return;
         case C_SUDO:
             if(slot == 1)
             {
@@ -364,6 +420,10 @@ unsigned cl_slots(const ClWorld* w, const ClPlay* p, const uint8_t* sel)
             return 1;
         case C_GREP:
         case C_RUN:
+        case C_XXD:
+        case C_BINWALK:
+        case C_TSHARK:
+        case C_ICAT:
             return 3;
         case C_GIT:
         {
@@ -737,6 +797,45 @@ static void strings_file(ClWorld* w,
     put(o, "(Nothing readable)");
 }
 
+// A step's payload that a tool shows for one file, like file or xxd -r.
+static unsigned res_for(const ClWorld* w, unsigned kind, unsigned node)
+{
+    for(unsigned r = 0; r < w->nres; r++)
+        if(w->res[r].kind == kind && w->res[r].node == node)
+            return r;
+    return NONE;
+}
+
+// What the file command says each kind of node really is.
+static const char* real_type(const ClNode* n)
+{
+    switch(n->kind)
+    {
+        case N_DIR:
+            return "directory";
+        case N_IMG:
+            return "JPEG image data";
+        case N_ZIP:
+            return "Zip archive data";
+        case N_BIN:
+        case N_EXE:
+            return "ELF 64-bit LSB";
+        case N_SRC:
+            return "C source, ASCII";
+        case N_ENC:
+        case N_BADPNG:
+            return "data";
+        case N_PCAP:
+            return "pcap capture file";
+        case N_DISK:
+            return "Linux ext4 image";
+        case N_KIT:
+            return "CyberLab kit";
+        default:
+            return "ASCII text";
+    }
+}
+
 static void move_here(ClWorld* w, ClPlay* p, unsigned node)
 {
     ClNode* n = &w->node[node];
@@ -1062,6 +1161,134 @@ unsigned cl_run(ClWorld* w,
             move_here(w, p, node);
             put(&o, "200 OK");
             put2(&o, "Saved: ", w->node[node].name);
+            break;
+        }
+        case C_FILE:
+        {
+            const ClNode* n = &w->node[a];
+            char line[40];
+            cl_copy(line, sizeof line, n->name);
+            cl_cat(line, sizeof line, ":");
+            put(&o, line);
+            put2(&o, "  ", real_type(n));
+            unsigned r = res_for(w, R_TYPE, a);
+            if(r != NONE)
+                reveal(w, p, &o, w->res[r].pay);
+            break;
+        }
+        case C_XXD:
+        {
+            unsigned f      = id_at(w, p, sel, 2);
+            ClNode* n       = &w->node[f];
+            if(a == MODE_VIEW)
+            {
+                static const char* const dumps[] = {
+                    "ffd8 ffe0 0010 4a46", "504b 0304 1400 0000", "7f45 4c46 0201 0100",
+                    "0000 0000 0d0a 1a0a", "d4c3 b2a1 0200 0400", "0000 0000 0000 0000",
+                    "4865 6c6c 6f2c 2074"};
+                unsigned d = n->kind == N_IMG      ? 0
+                             : n->kind == N_ZIP    ? 1
+                             : n->kind == N_BIN || n->kind == N_EXE ? 2
+                             : n->kind == N_BADPNG ? 3
+                             : n->kind == N_PCAP   ? 4
+                             : n->kind == N_DISK || n->kind == N_ENC ? 5
+                                                   : 6;
+                put(&o, "00000000:");
+                put(&o, dumps[d]);
+                if(n->kind == N_BADPNG)
+                {
+                    put(&o, "First bytes wiped.");
+                    put(&o, "PNG starts 8950 4e47");
+                }
+                break;
+            }
+            if(n->kind != N_BADPNG)
+            {
+                put(&o, "xxd: nothing to fix");
+                break;
+            }
+            n->kind = N_IMG;
+            put(&o, "Wrote 8950 4e47 0d0a");
+            put(&o, "Header fixed.");
+            unsigned r = res_for(w, R_PATCH, f);
+            if(r != NONE)
+                reveal(w, p, &o, w->res[r].pay);
+            break;
+        }
+        case C_BINWALK:
+        {
+            unsigned f = id_at(w, p, sel, 2);
+            unsigned got = 0;
+            put(&o, "OFFSET DESCRIPTION");
+            put2(&o, "0      ", real_type(&w->node[f]));
+            for(unsigned i = 0; i < w->nnodes; i++)
+                if((w->node[i].flags & NF_PACKED) && w->node[i].arg == f)
+                {
+                    put(&o, "14879  Zip archive");
+                    if(a == MODE_FIX)
+                    {
+                        w->node[i].flags =
+                            (uint8_t)((w->node[i].flags & ~NF_PACKED) | NF_SEEN);
+                        put2(&o, "Extracted: ", w->node[i].name);
+                    }
+                    got++;
+                }
+            if(!got)
+                put(&o, "Nothing hidden.");
+            break;
+        }
+        case C_TSHARK:
+        {
+            const ClNode* n = &w->node[a];
+            unsigned f      = id_at(w, p, sel, 2);
+            if(n->kind != N_PCAP)
+            {
+                put(&o, "tshark: not a");
+                put(&o, "capture file");
+                break;
+            }
+            static const char* const noise_by[4][2] = {
+                {"Q wiki.local A", "Q time.local A"},
+                {"GET /index.html 200", "GET /logo.png 200"},
+                {"(no ftp traffic)", ""},
+                {"(no smb traffic)", ""}};
+            if(f == n->arg)
+            {
+                reveal(w, p, &o, n->pay);
+                break;
+            }
+            for(unsigned k = 0; k < 2 && f < 4; k++)
+                if(noise_by[f][k][0])
+                    put(&o, noise_by[f][k]);
+            break;
+        }
+        case C_FLS:
+        {
+            const ClNode* n = &w->node[a];
+            if(n->kind != N_DISK)
+            {
+                put(&o, "fls: not a disk image");
+                break;
+            }
+            put(&o, "r/r 3: notes.txt");
+            reveal(w, p, &o, n->pay);
+            break;
+        }
+        case C_ICAT:
+        {
+            const ClNode* n = &w->node[a];
+            unsigned f      = id_at(w, p, sel, 2);
+            if(n->kind != N_DISK)
+            {
+                put(&o, "icat: not a disk image");
+                break;
+            }
+            if(f == INODE_DUD)
+            {
+                put(&o, "Milk, eggs, bread.");
+                break;
+            }
+            reveal(w, p, &o, w->res[f].pay);
             break;
         }
         default:

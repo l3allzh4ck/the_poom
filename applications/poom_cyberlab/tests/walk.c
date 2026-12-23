@@ -177,8 +177,33 @@ bool walk_solve(Walker* k)
                 walk_do(k, "exiftool", nm, NULL, NULL);
                 break;
             case S_ZIP:
-                walk_do(k, "unzip", "old.zip", NULL, NULL);
+                walk_do(k, "unzip", w->node[w->node[s->node].arg].name, NULL, NULL);
+                look(k);
                 walk_do(k, "cat", nm, NULL, NULL);
+                break;
+            case S_FTYPE:
+                walk_do(k, "file", nm, NULL, NULL);
+                break;
+            case S_HEADER:
+                walk_do(k, "xxd", "-l 16", nm, NULL);
+                walk_do(k, "xxd", "-r", nm, NULL);
+                break;
+            case S_CARVE:
+                walk_do(k, "binwalk", "-e", w->node[w->node[s->node].arg].name, NULL);
+                look(k);
+                walk_do(k, "cat", nm, NULL, NULL);
+                break;
+            case S_PCAP:
+            {
+                static const char* const f[] = {"-Y dns", "-Y http", "-Y ftp", "-Y smb"};
+                walk_do(k, "tshark -r", nm, f[w->node[s->node].arg & 3], NULL);
+                break;
+            }
+            case S_FLS:
+                walk_do(k, "fls", nm, NULL, NULL);
+                break;
+            case S_ICAT:
+                walk_do(k, "icat", nm, lb, NULL);
                 break;
             case S_VAR:
                 if(w->res[s->res].enc)
@@ -236,6 +261,8 @@ bool walk_solve(Walker* k)
     }
     if(k->failed)
         return false;
+    if(w->category == CAT_FORENSICS)
+        return k->p.won;
     // The target: get its tool, then decode it.
     uint32_t tneed = 0;
     if(w->target_unlock != NONE)

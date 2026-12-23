@@ -14,6 +14,23 @@ unsigned cl_brief(const ClWorld* w, ClLine* out, unsigned max)
     unsigned n = 0;
     cl_copy(out[n++], sizeof out[0], "> Link established");
     cl_copy(out[n++], sizeof out[0], "> 1 new message");
+    if(w->category == CAT_FORENSICS)
+    {
+        cl_copy(buf, sizeof buf, "This laptop was seized from ");
+        cl_cat(buf, sizeof buf, w->box[0].user);
+        cl_cat(buf, sizeof buf, ". They hit ");
+        cl_cat(buf, sizeof buf, cl_theme_org(w));
+        cl_cat(buf, sizeof buf, ".");
+        n = say(out, n, max, buf);
+        n = say(out, n, max, "Work out what they took.");
+        static const char* const ftail[LEVELS] = {
+            "Start with ls, then cat start.txt.",
+            "Files lie about what they are.",
+            "Some files are broken on purpose.",
+            "Traffic and deleted files talk.",
+            "Peel every layer. No hand-holding."};
+        return say(out, n, max, ftail[w->level]);
+    }
     cl_copy(buf, sizeof buf, "You're in. This box belongs to ");
     cl_cat(buf, sizeof buf, cl_theme_org(w));
     cl_cat(buf, sizeof buf, ".");
@@ -129,7 +146,10 @@ static void advice(const ClWorld* w,
             "That's base64.",         "Other branches?",
             "Headers can talk.",      "Talk to the service.",
             "What may you sudo?",     "Download it.",
-            "Scan that box.",         "Look that version up."};
+            "Scan that box.",         "Look that version up.",
+            "Is it what it says?",    "Look at its first bytes.",
+            "Something's inside it.", "Filter the traffic.",
+            "Deleted isn't gone.",    "Get that file back."};
         cl_copy(buf, size, vague[s->kind]);
         return;
     }
@@ -161,8 +181,43 @@ static void advice(const ClWorld* w,
             cl_cat(buf, size, name);
             break;
         case S_ZIP:
-            cl_copy(buf, size, "unzip old.zip in ");
+            cl_copy(buf, size, "unzip ");
+            cl_cat(buf, size, w->node[w->node[s->node].arg].name);
+            cl_cat(buf, size, " in ");
             cl_cat(buf, size, path);
+            break;
+        case S_FTYPE:
+            cl_copy(buf, size, "file ");
+            cl_cat(buf, size, name);
+            break;
+        case S_HEADER:
+            cl_copy(buf, size, "xxd -l 16 then xxd -r ");
+            cl_cat(buf, size, name);
+            break;
+        case S_CARVE:
+            cl_copy(buf, size, "binwalk -e ");
+            cl_cat(buf, size, w->node[w->node[s->node].arg].name);
+            cl_cat(buf, size, ", then cat ");
+            cl_cat(buf, size, name);
+            break;
+        case S_PCAP:
+        {
+            static const char* const protos[] = {"dns", "http", "ftp", "smb"};
+            cl_copy(buf, size, "tshark -r ");
+            cl_cat(buf, size, name);
+            cl_cat(buf, size, " -Y ");
+            cl_cat(buf, size, protos[w->node[s->node].arg & 3]);
+            break;
+        }
+        case S_FLS:
+            cl_copy(buf, size, "fls ");
+            cl_cat(buf, size, name);
+            break;
+        case S_ICAT:
+            cl_copy(buf, size, "icat ");
+            cl_cat(buf, size, name);
+            cl_cat(buf, size, " ");
+            cl_cat(buf, size, label);
             break;
         case S_VAR:
             cl_copy(buf, size, "echo ");
@@ -174,11 +229,14 @@ static void advice(const ClWorld* w,
             cl_copy(buf, size, "ls -la shows dates.");
             break;
         case S_HUGE:
-            cl_copy(buf, size, "strings fw.bin | grep ");
+            cl_copy(buf, size, "strings ");
+            cl_cat(buf, size, name);
+            cl_cat(buf, size, " | grep ");
             cl_cat(buf, size, label);
             break;
         case S_B64:
-            cl_copy(buf, size, "base64 -d msg.b64");
+            cl_copy(buf, size, "base64 -d ");
+            cl_cat(buf, size, name);
             break;
         case S_GIT:
             cl_copy(buf, size, "git branch, then checkout dev");
@@ -214,7 +272,7 @@ unsigned cl_hint(const ClWorld* w, ClPlay* p, ClLine* out, unsigned max)
     char buf[96];
     if(p->won)
         return 0;
-    if(p->target_seen && !p->target_told && w->level != LV_ADV &&
+    if(p->target_seen && !p->target_told && w->category == CAT_GENERAL && w->level != LV_ADV &&
        w->level != LV_FSOC && w->level != LV_NOOB)
     {
         p->target_told = true;
@@ -268,7 +326,12 @@ unsigned cl_after_unlock(const ClWorld* w, const ClPlay* p, ClLine* out, unsigne
         "Source code is a recipe.",
         "Pull files down to you.",
         "Every open port is a door.",
-        "Old versions have old holes."};
+        "Old versions have old holes.",
+        "Names lie. Bytes don't.",
+        "Every file starts with a signature.",
+        "Files hide inside files.",
+        "Every packet leaves a trail.",
+        "Deleting a file just hides it."};
     (void)w;
     if(p->new_unlock >= UNLOCKS || !lines[p->new_unlock][0])
         return 0;
@@ -277,8 +340,10 @@ unsigned cl_after_unlock(const ClWorld* w, const ClPlay* p, ClLine* out, unsigne
 
 unsigned cl_win_lines(const ClWorld* w, ClLine* out, unsigned max)
 {
-    (void)w;
-    unsigned n = say(out, 0, max, "That's the one. Good work. I'll be in touch.");
+    unsigned n = say(out, 0, max,
+                     w->category == CAT_FORENSICS
+                         ? "That's what they took. Case closed. I'll be in touch."
+                         : "That's the one. Good work. I'll be in touch.");
     if(n < max)
         cl_copy(out[n++], sizeof out[0], "   - White Rabbit");
     return n;

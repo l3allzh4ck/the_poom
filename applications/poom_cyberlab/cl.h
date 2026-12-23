@@ -65,8 +65,21 @@ typedef enum
     U_WGET,
     U_NMAP,
     U_SPLOIT,
+    U_FILE,    // Forensics from here on
+    U_XXD,
+    U_BINWALK,
+    U_TSHARK,
+    U_TSK,     // fls and icat
     UNLOCKS
 } ClUnlock;
+
+// Case categories. Each has its own generator and tools.
+typedef enum
+{
+    CAT_GENERAL,
+    CAT_FORENSICS,
+    CAT_BUILT
+} ClCategory;
 
 typedef enum
 {
@@ -91,6 +104,12 @@ typedef enum
     C_WGET,
     C_NMAP,
     C_SPLOIT,
+    C_FILE,
+    C_XXD,
+    C_BINWALK,
+    C_TSHARK,
+    C_FLS,
+    C_ICAT,
     CMDS
 } ClCmd;
 
@@ -106,7 +125,10 @@ typedef enum
     N_B64,
     N_SRC,
     N_EXE,
-    N_ENC
+    N_ENC,
+    N_BADPNG, // a picture with its header wiped
+    N_PCAP,   // a traffic capture
+    N_DISK    // a disk image
 } ClKind;
 
 enum
@@ -156,6 +178,12 @@ typedef enum
     S_WGET,
     S_SCAN,    // nmap a box you've been pointed at
     S_EXPLOIT, // searchsploit the service the scan found: a way in
+    S_FTYPE,   // Forensics: file shows what a file really is
+    S_HEADER,  // xxd -r puts back a wiped picture header
+    S_CARVE,   // binwalk -e pulls a file out of another
+    S_PCAP,    // tshark with the right filter
+    S_FLS,     // fls finds a deleted file in a disk image
+    S_ICAT,    // icat gets the deleted file back
     STEP_KINDS
 } ClStepKind;
 
@@ -230,8 +258,11 @@ typedef enum
     R_URL,  // curl -I shows headers
     R_FILE, // wget saves a file
     R_SVC,
-    R_HOST, // nmap scans it
-    R_VULN  // searchsploit looks it up
+    R_HOST,  // nmap scans it
+    R_VULN,  // searchsploit looks it up
+    R_TYPE,  // file on node shows pay
+    R_PATCH, // xxd -r on node shows pay
+    R_INODE  // icat can restore it
 } ClResKind;
 
 typedef struct
@@ -260,7 +291,7 @@ typedef struct
 typedef struct
 {
     uint32_t seed;
-    uint8_t level, theme;
+    uint8_t category, level, theme;
     uint8_t nboxes, nnodes, npays, nres, nsteps;
     uint8_t target, target_box;
     ClBox box[MAX_BOXES];
@@ -293,7 +324,8 @@ typedef struct
 } ClPlay;
 
 // Engine API (cl_world.c, cl_cmd.c)
-void cl_generate(ClWorld* w, unsigned level, uint32_t seed);
+void cl_generate(ClWorld* w, unsigned level, uint32_t seed); // General Skills
+void cl_generate_in(ClWorld* w, unsigned category, unsigned level, uint32_t seed);
 void cl_begin(const ClWorld* w, ClPlay* p);
 unsigned cl_slots(const ClWorld* w, const ClPlay* p, const uint8_t* sel);
 unsigned cl_options(const ClWorld* w,

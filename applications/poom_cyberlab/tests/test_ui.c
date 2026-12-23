@@ -97,7 +97,7 @@ int main(int argc, char** argv)
     unsigned seeds = argc > 1 ? (unsigned)atoi(argv[1]) : 200;
     if(argc > 2)
         dump = fopen(argv[2], "wb");
-    unsigned bad = 0;
+    unsigned bad = 0, played[CAT_BUILT] = {0};
     // Menu rules: a locked category doesn't start, Custom needs a tick,
     // B goes back from Custom, and B then B on the menu stays put.
     cl_game_init(&g, 99);
@@ -186,7 +186,9 @@ int main(int argc, char** argv)
             }
             else
             {
-                while(g.pick != 0 && g.pick != 1)
+                // Mixed, General Skills or Forensics in turn.
+                unsigned want = s % 4 == 2 ? 3u : s % 4 == 1 ? 0u : 1u;
+                while(g.pick != want)
                     press(CK_DOWN);
                 press(CK_A); // start the case
             }
@@ -210,6 +212,7 @@ int main(int argc, char** argv)
                     bad++;
                 }
             }
+            played[g.world.category < CAT_BUILT ? g.world.category : 0]++;
             copy = g.world;
             memset(&k, 0, sizeof k);
             k.w = &copy;
@@ -260,6 +263,7 @@ int main(int argc, char** argv)
                 dump = NULL;
             }
         }
-    printf("%u of %u cases failed through the buttons\n", bad, seeds * LEVELS);
+    printf("%u of %u cases failed through the buttons (%u General Skills, %u Forensics)\n",
+           bad, seeds * LEVELS, played[CAT_GENERAL], played[CAT_FORENSICS]);
     return bad != 0;
 }

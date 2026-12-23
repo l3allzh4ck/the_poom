@@ -399,6 +399,17 @@ static uint32_t needs(unsigned kind, bool enc_var)
             return 1u << U_NMAP;
         case S_EXPLOIT:
             return 1u << U_SPLOIT;
+        case S_FTYPE:
+            return 1u << U_FILE;
+        case S_HEADER:
+            return 1u << U_XXD;
+        case S_CARVE:
+            return 1u << U_BINWALK;
+        case S_PCAP:
+            return 1u << U_TSHARK;
+        case S_FLS:
+        case S_ICAT:
+            return 1u << U_TSK;
         default:
             return 0;
     }
@@ -770,6 +781,54 @@ static unsigned filler(Gen* g, unsigned box, unsigned dir)
     if(f != NONE)
         text(&g->w->node[f], fillers[k][1], fillers[k][2], NULL);
     return f;
+}
+
+// Kits: one for each tool a step needs that you don't start with.
+static void place_kits(Gen* g, unsigned n, bool enc_var)
+{
+    ClWorld* w = g->w;
+    uint32_t have = w->start_unlocks;
+    for(unsigned i = 0; i <= n; i++)
+    {
+        uint32_t need = i < n ? needs(w->step[i].kind, enc_var) : 0;
+        if(i == n && w->target_unlock != NONE)
+            need = 1u << w->target_unlock;
+        if(i == n && w->target_kind == T_ENC)
+            need |= 1u << U_GCC;
+        need &= ~have;
+        if(!need)
+            continue;
+        // A step's kits wait at the place before it. The target's tool
+        // waits at the last step, so the target is found first.
+        unsigned at = i == 0 ? 0 : i - 1;
+        if(i == n)
+            at = n - 1;
+        while(at > 0 && w->step[at].dir == NONE)
+            at--;
+        unsigned kbox = w->step[at].box, kdir = w->step[at].dir;
+        for(unsigned u = 0; u < UNLOCKS; u++)
+        {
+            if(!(need & (1u << u)))
+                continue;
+            char nm[16];
+            unsigned at_c = 0;
+            // "ls -a" becomes "ls-a.kit": file names have no spaces.
+            const char* kn = u == U_SPLOIT ? "sploit" : u == U_TSK ? "sleuthkit" : cl_unlock_name(u);
+            for(const char* c = kn; *c && at_c < 9; c++)
+                if(*c != ' ' && *c != '|')
+                    nm[at_c++] = *c;
+            nm[at_c] = 0;
+            cl_cat(nm, sizeof nm, ".kit");
+            unsigned k = add_node(g, kbox, kdir, N_KIT, nm);
+            if(k != NONE)
+            {
+                w->node[k].arg = (uint8_t)u;
+                w->kit_of[u]   = (uint8_t)k;
+            }
+            have |= 1u << u;
+        }
+    }
+
 }
 
 void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
@@ -1201,48 +1260,7 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         point(g, p, i + 1);
     }
 
-    // Kits: one for each tool a step needs that you don't start with.
-    uint32_t have = w->start_unlocks;
-    for(unsigned i = 0; i <= n; i++)
-    {
-        uint32_t need = i < n ? needs(w->step[i].kind, enc_var) : 0;
-        if(i == n && w->target_unlock != NONE)
-            need = 1u << w->target_unlock;
-        if(i == n && w->target_kind == T_ENC)
-            need |= 1u << U_GCC;
-        need &= ~have;
-        if(!need)
-            continue;
-        // A step's kits wait at the place before it. The target's tool
-        // waits at the last step, so the target is found first.
-        unsigned at = i == 0 ? 0 : i - 1;
-        if(i == n)
-            at = n - 1;
-        while(at > 0 && w->step[at].dir == NONE)
-            at--;
-        unsigned kbox = w->step[at].box, kdir = w->step[at].dir;
-        for(unsigned u = 0; u < UNLOCKS; u++)
-        {
-            if(!(need & (1u << u)))
-                continue;
-            char nm[16];
-            unsigned at_c = 0;
-            // "ls -a" becomes "ls-a.kit": file names have no spaces.
-            const char* kn = u == U_SPLOIT ? "sploit" : cl_unlock_name(u);
-            for(const char* c = kn; *c && at_c < 9; c++)
-                if(*c != ' ' && *c != '|')
-                    nm[at_c++] = *c;
-            nm[at_c] = 0;
-            cl_cat(nm, sizeof nm, ".kit");
-            unsigned k = add_node(g, kbox, kdir, N_KIT, nm);
-            if(k != NONE)
-            {
-                w->node[k].arg = (uint8_t)u;
-                w->kit_of[u]   = (uint8_t)k;
-            }
-            have |= 1u << u;
-        }
-    }
+    place_kits(g, n, enc_var);
 
     // Decoys: extra folders and harmless files.
     static const uint8_t decoys[LEVELS] = {1, 3, 4, 5, 5};
@@ -1351,4 +1369,423 @@ void cl_generate(ClWorld* w, unsigned level, uint32_t seed)
         if(f != NONE)
             text(&w->node[f], "Moved the files to", path, NULL);
     }
+}
+
+// ------------------------------------------------------------------ forensics
+// You're on a laptop seized from the attacker. A short look round finds the
+// evidence, then each file gives up one layer: a piece of the story and the
+// next file. The last layer shows what they took.
+enum
+{
+    FU_IMG,    // exiftool on a photo
+    FU_BIN,    // strings on a binary
+    FU_HUGE,   // strings | grep on a memory dump
+    FU_FAKE,   // file shows a "photo" is a zip, then unzip
+    FU_HEADER, // xxd -r fixes a wiped header, then exiftool
+    FU_B64,    // base64 -d
+    FU_CARVE,  // binwalk -e pulls a file out of a photo, then cat
+    FU_PCAP,   // tshark with the right filter
+    FU_DISK,   // fls finds a deleted file, icat brings it back
+    FUNITS
+};
+
+static const char* const handles[] = {"rook", "vex", "moth", "kade", "nyx", "jinx"};
+static const char* const protos[]  = {"dns", "http", "ftp", "smb"};
+
+// Steps each unit adds.
+static unsigned unit_steps(unsigned u)
+{
+    return u == FU_FAKE || u == FU_HEADER || u == FU_DISK ? 2 : 1;
+}
+
+static void unit_kinds(unsigned u, uint8_t* k)
+{
+    static const uint8_t first[FUNITS]  = {S_IMG,  S_BIN,    S_HUGE,  S_FTYPE, S_HEADER,
+                                           S_B64,  S_CARVE,  S_PCAP,  S_FLS};
+    static const uint8_t second[FUNITS] = {NONE,  NONE, NONE,  S_ZIP, S_IMG,
+                                           NONE,  NONE, NONE,  S_ICAT};
+    // binwalk is one step (extract and read); a fixed picture then needs
+    // exiftool; a fake photo then needs unzip.
+    k[0] = first[u];
+    k[1] = second[u];
+}
+
+// The pointer from one layer to the next: where it is and a nudge.
+static void fpoint(Gen* g, ClPay* p, unsigned next, bool nudge)
+{
+    ClWorld* w = g->w;
+    const ClStep* s = &w->step[next];
+    const ClStep* was = next ? &w->step[next - 1] : NULL;
+    char path[40];
+    // The second half of a pair works on the same file.
+    if(was && s->node != NONE && was->node != NONE &&
+       (s->kind == S_ZIP || s->kind == S_ICAT || (s->kind == S_IMG && was->kind == S_HEADER)))
+    {
+        if(s->kind == S_ZIP)
+        {
+            say(p, "A zip in disguise.");
+            say(p, "Open it up.");
+        }
+        else if(s->kind == S_IMG)
+            say(p, "Read its metadata.");
+        else
+        {
+            say2(p, "Deleted: inode ", w->res[s->res].label);
+            say(p, "Get it back.");
+            grant(p, G_RES, s->res);
+        }
+        return;
+    }
+    if(s->dir != NONE)
+    {
+        cl_path(w, s->dir, path, sizeof path);
+        p->dir = s->dir;
+        p->box = s->box;
+        cl_copy(p->path, sizeof p->path, path);
+        say(p, pick(&g->r, 2) ? "Look in" : "Next is in");
+        say(p, path);
+    }
+    unsigned shown = s->node;
+    if(s->kind == S_CARVE)
+        shown = w->node[s->node].arg; // the carrier photo
+    if(shown != NONE)
+        say(p, w->node[shown].name);
+    switch(s->kind)
+    {
+        case S_HUGE:
+            say2(p, "grep it for ", w->res[s->res].label);
+            grant(p, G_RES, s->res);
+            break;
+        case S_PCAP:
+            say2(p, "They used ", protos[w->node[s->node].arg]);
+            break;
+        case S_IMG:
+            if(nudge)
+                say(p, "Photos keep notes.");
+            break;
+        case S_BIN:
+            if(nudge)
+                say(p, "Binaries hide text.");
+            break;
+        case S_FTYPE:
+            if(nudge)
+                say(p, "Its name lies.");
+            break;
+        case S_HEADER:
+            if(nudge)
+                say(p, "It won't open.");
+            break;
+        case S_B64:
+            if(nudge)
+                say(p, "It's encoded.");
+            break;
+        case S_CARVE:
+            if(nudge)
+                say(p, "Heavy for a photo.");
+            break;
+        case S_FLS:
+            if(nudge)
+                say(p, "They deleted things.");
+            break;
+        default:
+            break;
+    }
+}
+
+static void forensics(Gen* g, unsigned level)
+{
+    ClWorld* w = g->w;
+    static const uint32_t base = (1u << U_LS) | (1u << U_CD) | (1u << U_CAT) | (1u << U_PWD);
+    static const uint32_t starts[LEVELS] = {
+        base,
+        base | (1u << U_EXIF) | (1u << U_STRINGS),
+        base | (1u << U_EXIF) | (1u << U_STRINGS) | (1u << U_FILE) | (1u << U_UNZIP) |
+            (1u << U_GREP) | (1u << U_PIPE) | (1u << U_LSA),
+        base | (1u << U_EXIF) | (1u << U_STRINGS) | (1u << U_FILE) | (1u << U_UNZIP) |
+            (1u << U_GREP) | (1u << U_PIPE) | (1u << U_LSA) | (1u << U_XXD) |
+            (1u << U_BASE64) | (1u << U_BINWALK),
+        base | (1u << U_EXIF) | (1u << U_STRINGS) | (1u << U_FILE) | (1u << U_UNZIP) |
+            (1u << U_GREP) | (1u << U_PIPE) | (1u << U_LSA) | (1u << U_XXD) |
+            (1u << U_BASE64) | (1u << U_BINWALK)};
+    w->start_unlocks = starts[level];
+    w->target_kind   = T_PLAIN;
+    w->target_unlock = NONE;
+    w->shape         = SH_SPREAD;
+    w->nboxes        = 1;
+    make_box(g, 0, "seized", handles[pick(&g->r, 6)]);
+
+    // Which layers, in what order: the level's own tools always, then a
+    // few from easier levels, shuffled.
+    uint8_t units[8];
+    unsigned nu = 0;
+    switch(level)
+    {
+        case LV_NOOB:
+            units[nu++] = FU_IMG;
+            units[nu++] = FU_BIN;
+            break;
+        case LV_BEGIN:
+        {
+            units[nu++] = FU_FAKE;
+            units[nu++] = FU_HUGE;
+            uint8_t more[2] = {FU_IMG, FU_BIN};
+            shuffle(g, more, 2);
+            unsigned extra = 1 + pick(&g->r, 2);
+            for(unsigned i = 0; i < extra; i++)
+                units[nu++] = more[i];
+            break;
+        }
+        case LV_INTER:
+        {
+            units[nu++] = FU_HEADER;
+            units[nu++] = FU_B64;
+            units[nu++] = FU_CARVE;
+            uint8_t more[4] = {FU_FAKE, FU_HUGE, FU_IMG, FU_BIN};
+            shuffle(g, more, 4);
+            units[nu++] = more[0];
+            break;
+        }
+        default:
+        {
+            units[nu++] = FU_PCAP;
+            units[nu++] = FU_DISK;
+            uint8_t more[7] = {FU_FAKE, FU_HUGE, FU_IMG, FU_BIN, FU_HEADER, FU_B64, FU_CARVE};
+            shuffle(g, more, 7);
+            unsigned extra = level == LV_FSOC ? 3 + pick(&g->r, 2) : 2;
+            for(unsigned i = 0; i < extra; i++)
+                units[nu++] = more[i];
+            break;
+        }
+    }
+    if(level != LV_NOOB)
+        shuffle(g, units, nu);
+    // Keep within MAX_STEPS: the start note plus every unit's steps.
+    unsigned total = 1;
+    for(unsigned i = 0; i < nu; i++)
+        total += unit_steps(units[i]);
+    while(total > MAX_STEPS && nu > 2)
+        total -= unit_steps(units[--nu]);
+
+    uint8_t kinds[MAX_STEPS];
+    uint8_t unit_of[MAX_STEPS];
+    unsigned n = 0;
+    kinds[n]     = S_NOTE;
+    unit_of[n++] = NONE;
+    for(unsigned i = 0; i < nu; i++)
+    {
+        uint8_t k[2];
+        unit_kinds(units[i], k);
+        kinds[n] = k[0];
+        unit_of[n++] = units[i];
+        if(k[1] != NONE)
+        {
+            kinds[n]     = k[1];
+            unit_of[n++] = units[i];
+        }
+    }
+    w->nsteps = (uint8_t)n;
+
+    // Pass 1: where each layer lives, and its files.
+    unsigned dir = w->box[0].home, max_depth = 3;
+    unsigned nwords = 0, decoy = add_res(g, R_WORD, "error");
+    w->res[decoy].known = true;
+    for(unsigned i = 0; i < n; i++)
+    {
+        ClStep* s = &w->step[i];
+        s->kind   = kinds[i];
+        s->node   = NONE;
+        s->res    = NONE;
+        s->unlock = NONE;
+        s->box    = 0;
+        s->pay    = (uint8_t)add_pay(g, i);
+        bool same = i > 0 && unit_of[i] != NONE && unit_of[i] == unit_of[i - 1];
+        if(i > 0 && !same && (i == 1 || pick(&g->r, 5) < 3))
+        {
+            unsigned d = new_dir(g, 0, max_depth);
+            if(d != NONE)
+                dir = d;
+        }
+        s->dir = (uint8_t)dir;
+        static const char* const pics[]  = {"lobby.jpg", "badge.jpg", "door.jpg", "van.jpg"};
+        static const char* const fakes[] = {"cat.jpg", "beach.jpg", "cv.pdf", "song.mp3"};
+        static const char* const bins[]  = {"notes.bin", "tool.bin", "cfg.bin"};
+        switch(s->kind)
+        {
+            case S_NOTE:
+                s->node = (uint8_t)add_node(g, 0, dir, N_TEXT, "start.txt");
+                break;
+            case S_IMG:
+                if(same) // the fixed picture from the step before
+                    s->node = w->step[i - 1].node;
+                else
+                    s->node = (uint8_t)add_node(g, 0, dir, N_IMG, pics[pick(&g->r, 4)]);
+                break;
+            case S_BIN:
+                s->node = (uint8_t)add_node(g, 0, dir, N_BIN, bins[pick(&g->r, 3)]);
+                break;
+            case S_HUGE:
+                s->res  = (uint8_t)add_res(g, R_WORD, words[nwords++ % 6]);
+                s->node = (uint8_t)add_node(g, 0, dir, N_BIN, "mem.dmp");
+                w->node[s->node].flags |= NF_HUGE;
+                w->node[s->node].arg = s->res;
+                break;
+            case S_FTYPE:
+            {
+                s->node = (uint8_t)add_node(g, 0, dir, N_ZIP, fakes[pick(&g->r, 4)]);
+                s->res  = (uint8_t)add_res(g, R_TYPE, "");
+                w->res[s->res].node = s->node;
+                w->res[s->res].pay  = s->pay;
+                break;
+            }
+            case S_ZIP:
+            {
+                unsigned z = w->step[i - 1].node;
+                s->node    = (uint8_t)add_node(g, 0, dir, N_TEXT, "plan.txt");
+                w->node[s->node].flags |= NF_PACKED;
+                w->node[s->node].arg = (uint8_t)z;
+                break;
+            }
+            case S_HEADER:
+                s->node = (uint8_t)add_node(g, 0, dir, N_BADPNG, "scan.png");
+                s->res  = (uint8_t)add_res(g, R_PATCH, "");
+                w->res[s->res].node = s->node;
+                w->res[s->res].pay  = s->pay;
+                break;
+            case S_B64:
+                s->node = (uint8_t)add_node(g, 0, dir, N_B64, "key.b64");
+                break;
+            case S_CARVE:
+            {
+                unsigned c = add_node(g, 0, dir, N_IMG, "wallpaper.jpg");
+                s->node    = (uint8_t)add_node(g, 0, dir, N_TEXT, "inside.txt");
+                w->node[s->node].flags |= NF_PACKED;
+                w->node[s->node].arg = (uint8_t)c;
+                break;
+            }
+            case S_PCAP:
+                s->node = (uint8_t)add_node(g, 0, dir, N_PCAP, "net.pcap");
+                w->node[s->node].arg = (uint8_t)pick(&g->r, 4);
+                break;
+            case S_FLS:
+                s->node = (uint8_t)add_node(g, 0, dir, N_DISK, "usb.img");
+                break;
+            case S_ICAT:
+            {
+                char num[6];
+                cl_num(num, sizeof num, 11 + pick(&g->r, 80), 1);
+                s->node = w->step[i - 1].node;
+                s->res  = (uint8_t)add_res(g, R_INODE, num);
+                w->res[s->res].pay = s->pay;
+                break;
+            }
+        }
+        // Pay sits on the node unless a tool shows it from a resource.
+        if(s->node != NONE && s->kind != S_FTYPE && s->kind != S_HEADER &&
+           s->kind != S_ICAT)
+            w->node[s->node].pay = s->pay;
+        uint32_t need = needs(s->kind, false) & ~w->start_unlocks;
+        for(unsigned u = 0; u < UNLOCKS; u++)
+            if(need & (1u << u))
+                s->unlock = (uint8_t)u;
+    }
+    w->target = w->step[n - 1].node;
+
+    // Pass 2: the story in each layer, then the way to the next.
+    static const char* const story[STEP_KINDS] = {
+        [S_NOTE]   = "Seized at 06:10.",
+        [S_IMG]    = "Shot at 02:14 AM.",
+        [S_BIN]    = "todo: wipe the logs",
+        [S_HUGE]   = "copy started 03:10",
+        [S_FTYPE]  = "Not a photo at all.",
+        [S_ZIP]    = "Step 1: get inside.",
+        [S_HEADER] = "They wiped it.",
+        [S_B64]    = "Hidden in base64.",
+        [S_CARVE]  = "Tucked in a photo.",
+        [S_PCAP]   = "Uploaded at 03:20.",
+        [S_FLS]    = "r/r * : deleted",
+        [S_ICAT]   = "Their exit plan."};
+    for(unsigned i = 0; i < n; i++)
+    {
+        ClStep* s = &w->step[i];
+        ClPay* p  = &w->pay[s->pay];
+        if(s->kind == S_FLS)
+        {
+            // fls lists the deleted file with its inode number.
+            char line[24];
+            const ClStep* nx = &w->step[i + 1];
+            cl_copy(line, sizeof line, "r/r * ");
+            cl_cat(line, sizeof line, w->res[nx->res].label);
+            cl_cat(line, sizeof line, ": exit.txt");
+            say(p, line);
+        }
+        else if(story[s->kind])
+            say(p, story[s->kind]);
+        if(i + 1 < n)
+        {
+            fpoint(g, p, i + 1, level <= LV_BEGIN);
+            continue;
+        }
+        // The last layer: what they took.
+        say(p, "They took this:");
+        intel(g, p);
+    }
+    place_kits(g, n, false);
+
+    // Red herrings: files whose names lie, and tools that find nothing.
+    static const uint8_t lies[LEVELS] = {1, 2, 3, 3, 4};
+    for(unsigned k = 0; k < lies[level]; k++)
+    {
+        unsigned at = w->step[pick(&g->r, n)].dir;
+        unsigned f  = NONE;
+        switch(pick(&g->r, 4))
+        {
+            case 0: // a "photo" that's just text
+                f = child_named(w, at, "selfie.jpg") ? NONE : add_node(g, 0, at, N_TEXT, "selfie.jpg");
+                if(f != NONE)
+                    text(&w->node[f], "Grocery list:", "milk, eggs", NULL);
+                break;
+            case 1: // a "zip" that's a photo
+                f = child_named(w, at, "backup.zip") ? NONE : add_node(g, 0, at, N_IMG, "backup.zip");
+                break;
+            case 2: // a binary with nothing in it
+                f = child_named(w, at, "driver.bin") ? NONE : add_node(g, 0, at, N_BIN, "driver.bin");
+                break;
+            default: // a "capture" that's just text
+                f = child_named(w, at, "old.pcap") ? NONE : add_node(g, 0, at, N_TEXT, "old.pcap");
+                if(f != NONE)
+                    text(&w->node[f], "Saved for later.", NULL, NULL);
+                break;
+        }
+        (void)f;
+    }
+    // Plain clutter.
+    static const uint8_t clutter[LEVELS] = {1, 2, 3, 3, 3};
+    for(unsigned k = 0; k < clutter[level]; k++)
+    {
+        unsigned d = new_dir(g, 0, max_depth);
+        if(d == NONE)
+            break;
+        filler(g, 0, d);
+    }
+}
+
+void cl_generate_in(ClWorld* w, unsigned category, unsigned level, uint32_t seed)
+{
+    if(category != CAT_FORENSICS)
+    {
+        cl_generate(w, level, seed);
+        return;
+    }
+    memset(w, 0, sizeof *w);
+    Gen gen = {w, seed ? seed : 1};
+    Gen* g  = &gen;
+    for(unsigned i = 0; i < 4; i++)
+        cl_rand(&g->r);
+    w->seed     = seed;
+    w->category = CAT_FORENSICS;
+    w->level    = (uint8_t)(level < LEVELS ? level : LV_NOOB);
+    w->theme    = (uint8_t)pick(&g->r, THEMES);
+    w->target   = NONE;
+    memset(w->kit_of, NONE, sizeof w->kit_of);
+    forensics(g, w->level);
 }

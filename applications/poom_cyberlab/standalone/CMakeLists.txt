@@ -17,6 +17,6 @@ file(WRITE "${CMAKE_BINARY_DIR}/poom.defaults" "${defaults}")
 set(SDKCONFIG_DEFAULTS "${CMAKE_BINARY_DIR}/poom.defaults;${POOM}/sdkconfig.esp32c5.ram_optimization")
 set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig")
 # CyberLab version: also the .bin name (cyberlab-v<version>.bin).
-set(PROJECT_VER "0.7.4")
+set(PROJECT_VER "0.7.5")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(cyberlab)

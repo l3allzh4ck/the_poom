@@ -14,14 +14,14 @@ enum
     AFTER_WIN
 };
 
-static const char* const categories[CATEGORIES] = {
-    "General Skills", "Cryptography", "Forensics", "Web Exploitation",
-    "Reverse Engineering"};
+static const char* const categories[CATEGORIES] = {"General Skills", "Cryptography",
+                                                   "Forensics", "Reverse Engineering"};
+// The engine's category behind each one, or NONE while it's locked.
+static const uint8_t category_id[CATEGORIES] = {CAT_GENERAL, NONE, CAT_FORENSICS, NONE};
 
 // What the Category field rolls through.
-static const char* const picks[PICKS] = {
-    "Mixed",     "General Skills",   "Cryptography",        "Forensics",
-    "Web Exploitation", "Reverse Engineering", "Custom"};
+static const char* const picks[PICKS] = {"Mixed",     "General Skills",      "Cryptography",
+                                         "Forensics", "Reverse Engineering", "Custom"};
 enum
 {
     PICK_CUSTOM    = PICKS - 1,
@@ -41,19 +41,19 @@ enum
 static const char* const firsts[FIRSTS] = {"alpha", "bravo", "charlie", "delta",
                                            "echo",  "settings", "exit"};
 static const char* const first_about[FIRSTS] = {
-    "2 boxes, step by step.", "Kits, gentle nudges.", "3 boxes, few hints.",
+    "2 boxes, step by step", "Kits, gentle nudges.", "3 boxes, few hints.",
     "No hints at all.",       "Scan, exploit, own.",  "Sound and lights.",
     "Leave CyberLab."};
 // Its second part: the category number.
-static const char* const pick_keys[PICKS] = {"1", "2", "3", "4", "5", "6", "7"};
+static const char* const pick_keys[PICKS] = {"1", "2", "3", "4", "5", "6"};
 static const char* const pick_about[PICKS] = {
-    "Any category.", "Files, folders, logs.", "Coming soon.", "Coming soon.",
-    "Coming soon.",  "Coming soon.",          "Pick your own mix."};
+    "Any category.",          "Files, folders, logs.", "Coming soon.",
+    "Peel the evidence.",    "Coming soon.",          "Pick your own mix."};
 
-// Only General Skills has cases so far; the rest show a padlock.
+// Categories that aren't built yet show a padlock.
 static bool cat_locked(unsigned c)
 {
-    return c != 0;
+    return c >= CATEGORIES || category_id[c] == NONE;
 }
 
 static bool pick_locked(unsigned p)
@@ -159,9 +159,29 @@ static void exe_name(const ClGame* g, char* buf, unsigned size)
 
 // exe: when started from the ./ menu, its command and a loading line come
 // first; NULL for the next case after a win.
+// The category for the next case: the one picked, or a random one of the
+// built categories that Mixed or Custom covers.
+static unsigned case_category(ClGame* g)
+{
+    unsigned mask;
+    if(g->pick == PICK_CUSTOM)
+        mask = g->cust_mask;
+    else if(g->pick == 0)
+        mask = (1u << CATEGORIES) - 1;
+    else
+        mask = 1u << (g->pick - 1);
+    uint8_t cand[CATEGORIES];
+    unsigned n = 0;
+    for(unsigned c = 0; c < CATEGORIES; c++)
+        if((mask >> c & 1u) && !cat_locked(c))
+            cand[n++] = category_id[c];
+    return n ? cand[cl_rand(&g->rng) % n] : CAT_GENERAL;
+}
+
 static void new_case(ClGame* g, const char* exe)
 {
-    cl_generate(&g->world, g->level, cl_rand(&g->rng));
+    unsigned cat = case_category(g);
+    cl_generate_in(&g->world, cat, g->level, cl_rand(&g->rng));
     cl_begin(&g->world, &g->play);
     g->nhist = g->nqueue = g->qline = g->qchar = g->page = 0;
     g->paused = g->quit_ask = false;
@@ -1659,7 +1679,8 @@ static void draw_help(ClGame* g)
     static const char* const names[CMDS] = {
         "ls",   "cd",        "cat", "pwd",      "ssh", "exit", "grep",
         "strings", "exiftool", "unzip", "echo", "base64", "git", "curl",
-        "nc",   "sudo",      "gcc", "./",       "wget", "nmap", "searchsploit"};
+        "nc",   "sudo",      "gcc", "./",       "wget", "nmap", "searchsploit",
+        "file", "xxd",       "binwalk", "tshark", "fls", "icat"};
     char head[24];
     cl_copy(head, sizeof head, "Help: ");
     if(g->help_cmd < CMDS)
