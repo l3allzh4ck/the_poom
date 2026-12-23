@@ -479,11 +479,25 @@ static bool menu_nfc_t2t_cancel_requested_(void* user_ctx)
  */
 static void menu_nfc_draw_frame_(const char *title)
 {
+    const char *t = (title != NULL) ? title : "NFC";
+    size_t n = 0U;
+
     poom_arduboy_clear();
     poom_arduboy_set_text_size(1);
 
-    poom_arduboy_set_cursor(46, 2);
-    (void)poom_arduboy_print(title ? title : "NFC");
+    /* Centre the title the same way the Chameleon Console headers do, instead
+     * of a fixed offset that pushes longer titles off to the right. */
+    while((t[n] != '\0') && (n < 21U))
+    {
+        n++;
+    }
+    int title_x = ((int)ARDUBOY_WIDTH - (int)(n * 6U)) / 2;
+    if(title_x < 0)
+    {
+        title_x = 0;
+    }
+    poom_arduboy_set_cursor((int16_t)title_x, 2);
+    (void)poom_arduboy_print(t);
     poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
 
     poom_arduboy_draw_rect(0, BOX_Y, ARDUBOY_WIDTH, BOX_H, WHITE);
@@ -4132,14 +4146,17 @@ static void menu_nfc_draw_emulate_sd_list_(void)
 {
     const int count = s_sd_dump_count;
     const bool restore = s_state == MENU_NFC_STATE_RESTORE_SD_LIST;
-    const bool amiibo = s_state == MENU_NFC_STATE_AMIIBO_LIST;
+    /* The Chameleon SEND A TAG picker reuses AMIIBO_LIST but lists /nfc tags,
+     * so it draws like the plain NFC list (header "SEND A TAG"), not Amiibo. */
+    const bool amiibo = (s_state == MENU_NFC_STATE_AMIIBO_LIST) && !s_cham_send_active;
 
     if(count <= 0)
     {
-        menu_nfc_draw_frame_(restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC"));
+        menu_nfc_draw_frame_(s_cham_send_active ? "SEND A TAG" : (restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC")));
         poom_arduboy_set_cursor(6, 30);
         (void)poom_arduboy_print(restore ? F("No Classic dumps") :
-                                 (amiibo ? F("No saved Amiibo") : F("No SD dumps")));
+                                 (s_cham_send_active ? F("No saved tags") :
+                                  (amiibo ? F("No saved Amiibo") : F("No SD dumps"))));
         poom_arduboy_set_cursor(72, 56);
         (void)poom_arduboy_print(F("B:BACK"));
         poom_arduboy_display();
@@ -4157,7 +4174,7 @@ static void menu_nfc_draw_emulate_sd_list_(void)
     if(s_sd_dump_scroll < 0) s_sd_dump_scroll = 0;
     if(s_sd_dump_scroll > max_scroll) s_sd_dump_scroll = max_scroll;
 
-    menu_nfc_draw_frame_(restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC"));
+    menu_nfc_draw_frame_(s_cham_send_active ? "SEND A TAG" : (restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC")));
 
     for(int row = 0; row < VISIBLE_ROWS; row++)
     {
@@ -6109,8 +6126,11 @@ static void menu_nfc_amiibo_send_to_chameleon_(void)
 
     (void)snprintf(abs_path, sizeof(abs_path), "%s%s", SD_CARD_PATH, s_cham_send_path);
     s_cham_link_used = true;
-    result = chameleon_link_send_amiibo(abs_path, s_cham_slot, s_amiibo->name,
-                                        menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
+    /* SEND A TAG browses the /nfc tag folder, so these are generic NTAG/UL
+     * tags, not Amiibo; send_tag sizes the slot to the tag and reports
+     * CHAMELEON_LINK_ERR_UNSUPPORTED for a file this build can't send yet. */
+    result = chameleon_link_send_tag(abs_path, s_cham_slot, s_amiibo->name,
+                                     menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
     s_menu_nfc_scan_cancel_requested = false;
 
     if(result == CHAMELEON_LINK_CANCELLED)
@@ -7128,8 +7148,18 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                 s_state == MENU_NFC_STATE_AMIIBO_SYNCING)
         {
             s_menu_nfc_scan_cancel_requested = true;
-            s_cham_send_active = false;
-            s_state = MENU_NFC_STATE_AMIIBO_MENU;
+            if(s_cham_send_active && (s_state == MENU_NFC_STATE_AMIIBO_LIST))
+            {
+                /* SEND A TAG was launched from the Chameleon Console, so B
+                 * returns there, not into the Amiibo menu. */
+                s_cham_send_active = false;
+                s_state = MENU_NFC_STATE_CHAM_MENU;
+            }
+            else
+            {
+                s_cham_send_active = false;
+                s_state = MENU_NFC_STATE_AMIIBO_MENU;
+            }
         }
         else if(s_state == MENU_NFC_STATE_AMIIBO_MENU)
         {
@@ -7823,8 +7853,11 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                 }
                 else if(pick == 1U)
                 {
-                    /* SEND A TAG: reuse the existing Amiibo picker; the chosen
-                     * file is sent to a Chameleon slot instead of emulated.
+                    /* SEND A TAG: browse the saved NFC tags on the SD card
+                     * (the /nfc folder, same list as EMULATE from SD), then
+                     * send the chosen tag to a Chameleon slot. The picker reuses
+                     * the AMIIBO_LIST state, but s_cham_send_active routes the
+                     * pick to the Chameleon send rather than POOM emulation.
                      * Shut the BLE link (and its heavy stack buffers) down first
                      * to free memory before the picker allocates; the send
                      * reopens the link itself. The picker's own allocation also
@@ -7835,7 +7868,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                     if(menu_nfc_amiibo_ctx_acquire_())
                     {
                         s_cham_send_active = true;
-                        menu_nfc_amiibo_load_files_();
+                        menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_NFC_DUMP);
                         s_state = MENU_NFC_STATE_AMIIBO_LIST;
                     }
                     else
