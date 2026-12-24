@@ -1951,31 +1951,35 @@ static void menu_nfc_draw_amiibo_actions_(void)
  *
  * @return void
  */
-/* Thin scroll indicator on the right edge: a track with a thumb sized and
- * placed to show how far through a longer list the window sits. Call it last,
- * after the rows and their highlights, so it draws solid over any inversion. */
+/* Scroll indicator on the right edge: a solid white rail with a dark node that
+ * marks how far through a longer list the window sits. Call it last, after the
+ * rows and their highlights: the white rail is drawn solid so it paints over the
+ * selected row's full-width inversion, and the black node then always reads as a
+ * dark marker on the light rail, whichever row is highlighted. */
 static void menu_nfc_draw_scrollbar_(int first, int visible, int count)
 {
-    const int16_t x = (int16_t)(ARDUBOY_WIDTH - 3);
+    const int16_t bx = (int16_t)(ARDUBOY_WIDTH - 4); /* rail spans the last 4 px */
     const int16_t y0 = 12;
     const int16_t h = 40;
-    int16_t thumb_h;
-    int16_t thumb_y;
+    int16_t node_h;
+    int16_t node_y;
     int denom;
 
     if((count <= visible) || (count <= 0))
     {
         return;
     }
-    thumb_h = (int16_t)(((int)h * visible) / count);
-    if(thumb_h < 4)
+    node_h = (int16_t)(((int)h * visible) / count);
+    if(node_h < 6)
     {
-        thumb_h = 4;
+        node_h = 6;
     }
     denom = count - visible;
-    thumb_y = (int16_t)((int)y0 + (((int)(h - thumb_h) * first) / denom));
-    poom_arduboy_draw_rect(x, y0, 2, h, WHITE);
-    poom_arduboy_fill_rect(x, thumb_y, 2, thumb_h, WHITE);
+    node_y = (int16_t)((int)y0 + (((int)(h - node_h) * first) / denom));
+    /* Fat white rail, opaque over any row highlight underneath. */
+    poom_arduboy_fill_rect(bx, y0, 4, h, WHITE);
+    /* Black node inset 1 px, so it shows as a dark marker with white margins. */
+    poom_arduboy_fill_rect((int16_t)(bx + 1), node_y, 2, node_h, BLACK);
 }
 
 static void menu_nfc_draw_main_(void)
