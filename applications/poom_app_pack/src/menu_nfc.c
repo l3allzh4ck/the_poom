@@ -169,6 +169,7 @@ typedef enum
     MENU_NFC_STATE_AMIIBO_SLOT,
     MENU_NFC_STATE_AMIIBO_SENDING,
     MENU_NFC_STATE_CHAM_MENU,
+    MENU_NFC_STATE_CHAM_SEND_FOLDER,
     MENU_NFC_STATE_CHAM_SLOT_LOAD,
     MENU_NFC_STATE_CHAM_SLOT,
     MENU_NFC_STATE_CHAM_READING,
@@ -341,9 +342,10 @@ static chameleon_slot_info_t s_cham_slots[CHAMELEON_LINK_SLOT_COUNT];
 static bool s_cham_top_level = false;
 /* True while SEND A TAG was launched from the Chameleon menu (B returns there). */
 static bool s_cham_send_active = false;
-/* SEND A TAG: true saves the tag to the slot (persists), false sends it live to
- * the slot's working memory only (non-destructive, reverts on Chameleon reboot). */
-static bool s_cham_send_commit = true;
+/* SEND A TAG folder picker: 0 = Amiibo folder, 1 = NFC tags folder. */
+static uint8_t s_cham_send_folder = 0U;
+/* True when the chosen folder is the Amiibo folder (send as an Amiibo dump). */
+static bool s_cham_send_is_amiibo = false;
 static char s_cham_send_path[96] = "";
 /* Path (from the SD root, e.g. "/nfc/Scan1.nfc") of the last remote-scanned tag. */
 static char s_cham_scan_path[96] = "";
@@ -1949,6 +1951,33 @@ static void menu_nfc_draw_amiibo_actions_(void)
  *
  * @return void
  */
+/* Thin scroll indicator on the right edge: a track with a thumb sized and
+ * placed to show how far through a longer list the window sits. Call it last,
+ * after the rows and their highlights, so it draws solid over any inversion. */
+static void menu_nfc_draw_scrollbar_(int first, int visible, int count)
+{
+    const int16_t x = (int16_t)(ARDUBOY_WIDTH - 3);
+    const int16_t y0 = 12;
+    const int16_t h = 40;
+    int16_t thumb_h;
+    int16_t thumb_y;
+    int denom;
+
+    if((count <= visible) || (count <= 0))
+    {
+        return;
+    }
+    thumb_h = (int16_t)(((int)h * visible) / count);
+    if(thumb_h < 4)
+    {
+        thumb_h = 4;
+    }
+    denom = count - visible;
+    thumb_y = (int16_t)((int)y0 + (((int)(h - thumb_h) * first) / denom));
+    poom_arduboy_draw_rect(x, y0, 2, h, WHITE);
+    poom_arduboy_fill_rect(x, thumb_y, 2, thumb_h, WHITE);
+}
+
 static void menu_nfc_draw_main_(void)
 {
     menu_nfc_draw_frame_("NFC");
@@ -1990,6 +2019,7 @@ static void menu_nfc_draw_main_(void)
     poom_arduboy_set_cursor(72, 56);
     (void)poom_arduboy_print(F("B:EXIT"));
 
+    menu_nfc_draw_scrollbar_(first, 4, (int)MENU_NFC_OPT_COUNT);
     poom_arduboy_display();
 }
 
@@ -4149,16 +4179,17 @@ static void menu_nfc_draw_emulate_sd_list_(void)
 {
     const int count = s_sd_dump_count;
     const bool restore = s_state == MENU_NFC_STATE_RESTORE_SD_LIST;
-    /* The Chameleon SEND A TAG picker reuses AMIIBO_LIST but lists /nfc tags,
-     * so it draws like the plain NFC list (header "SEND A TAG"), not Amiibo. */
-    const bool amiibo = (s_state == MENU_NFC_STATE_AMIIBO_LIST) && !s_cham_send_active;
+    /* The Chameleon SEND A TAG picker reuses AMIIBO_LIST for both folders: the
+     * Amiibo folder draws Amiibo-style, the NFC tags folder draws plain-NFC. */
+    const bool amiibo = (s_state == MENU_NFC_STATE_AMIIBO_LIST) &&
+                        (!s_cham_send_active || s_cham_send_is_amiibo);
 
     if(count <= 0)
     {
-        menu_nfc_draw_frame_(s_cham_send_active ? "SEND A TAG" : (restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC")));
+        menu_nfc_draw_frame_(s_cham_send_active ? (s_cham_send_is_amiibo ? "AMIIBO" : "NFC TAGS") : (restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC")));
         poom_arduboy_set_cursor(6, 30);
         (void)poom_arduboy_print(restore ? F("No Classic dumps") :
-                                 (s_cham_send_active ? F("No saved tags") :
+                                 (s_cham_send_active ? (s_cham_send_is_amiibo ? F("No saved Amiibo") : F("No saved tags")) :
                                   (amiibo ? F("No saved Amiibo") : F("No SD dumps"))));
         poom_arduboy_set_cursor(72, 56);
         (void)poom_arduboy_print(F("B:BACK"));
@@ -4177,7 +4208,7 @@ static void menu_nfc_draw_emulate_sd_list_(void)
     if(s_sd_dump_scroll < 0) s_sd_dump_scroll = 0;
     if(s_sd_dump_scroll > max_scroll) s_sd_dump_scroll = max_scroll;
 
-    menu_nfc_draw_frame_(s_cham_send_active ? "SEND A TAG" : (restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC")));
+    menu_nfc_draw_frame_(s_cham_send_active ? (s_cham_send_is_amiibo ? "AMIIBO" : "NFC TAGS") : (restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC")));
 
     for(int row = 0; row < VISIBLE_ROWS; row++)
     {
@@ -6129,12 +6160,19 @@ static void menu_nfc_amiibo_send_to_chameleon_(void)
 
     (void)snprintf(abs_path, sizeof(abs_path), "%s%s", SD_CARD_PATH, s_cham_send_path);
     s_cham_link_used = true;
-    /* SEND A TAG browses the /nfc tag folder, so these are generic NTAG/UL
-     * tags, not Amiibo; send_tag sizes the slot to the tag and reports
-     * CHAMELEON_LINK_ERR_UNSUPPORTED for a file this build can't send yet. */
-    result = chameleon_link_send_tag(abs_path, s_cham_slot, s_amiibo->name,
-                                     s_cham_send_commit,
-                                     menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
+    /* From the Amiibo folder, send as a full Amiibo (NTAG215 with the UID/PWD
+     * handling that makes it register). From the NFC tags folder, send_tag
+     * handles any NTAG/UL size and reports ERR_UNSUPPORTED for one it can't. */
+    if(s_cham_send_is_amiibo)
+    {
+        result = chameleon_link_send_amiibo(abs_path, s_cham_slot, s_amiibo->name,
+                                            menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
+    }
+    else
+    {
+        result = chameleon_link_send_tag(abs_path, s_cham_slot, s_amiibo->name,
+                                         menu_nfc_cham_progress_, menu_nfc_cham_cancel_, NULL);
+    }
     s_menu_nfc_scan_cancel_requested = false;
 
     if(result == CHAMELEON_LINK_CANCELLED)
@@ -6146,9 +6184,7 @@ static void menu_nfc_amiibo_send_to_chameleon_(void)
     if(result == CHAMELEON_LINK_OK)
     {
         (void)snprintf(ok_line, sizeof(ok_line), "On slot %u", (unsigned)(s_cham_slot + 1U));
-        menu_nfc_set_info_return_(ok_line,
-                                  s_cham_send_commit ? "Tap Chameleon" : "Live, reboot clears",
-                                  MENU_NFC_STATE_AMIIBO_LIST);
+        menu_nfc_set_info_return_(ok_line, "Tap Chameleon", MENU_NFC_STATE_AMIIBO_LIST);
         return;
     }
     chameleon_link_result_text(result, &line1, &line2);
@@ -6170,9 +6206,7 @@ static void menu_nfc_draw_amiibo_slot_(void)
     poom_arduboy_set_cursor(40, 30);
     (void)poom_arduboy_print(slot_line);
     poom_arduboy_set_cursor(4, 42);
-    (void)poom_arduboy_print(F("Mode:"));
-    poom_arduboy_set_cursor(40, 42);
-    (void)poom_arduboy_print(s_cham_send_commit ? F("< Save >") : F("< Temp >"));
+    (void)poom_arduboy_print(F("Overwrites slot"));
     poom_arduboy_set_cursor(0, 56);
     (void)poom_arduboy_print(F("A:SEND"));
     poom_arduboy_set_cursor(72, 56);
@@ -6705,6 +6739,29 @@ static uint8_t menu_nfc_cham_window_top_(uint8_t sel, uint8_t count, uint8_t *to
     return t;
 }
 
+static void menu_nfc_draw_cham_send_folder_(void)
+{
+    static const char *const labels[2] = {"Amiibo", "NFC tags"};
+    const uint8_t sel = (s_cham_send_folder < 2U) ? s_cham_send_folder : 0U;
+
+    menu_nfc_draw_frame_("SEND A TAG");
+    for(uint8_t i = 0U; i < 2U; i++)
+    {
+        const int16_t y = (int16_t)(LIST_Y0 + i * ROW_STEP);
+        poom_arduboy_set_cursor(4, y);
+        (void)poom_arduboy_print(labels[i]);
+        if(i == sel)
+        {
+            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
+        }
+    }
+    poom_arduboy_set_cursor(0, 56);
+    (void)poom_arduboy_print(F("A:OPEN"));
+    poom_arduboy_set_cursor(72, 56);
+    (void)poom_arduboy_print(F("B:BACK"));
+    poom_arduboy_display();
+}
+
 static void menu_nfc_draw_cham_menu_(void)
 {
     const uint8_t sel = (s_cham_menu_sel < CHAM_MENU_COUNT) ? s_cham_menu_sel : 0U;
@@ -6744,6 +6801,7 @@ static void menu_nfc_draw_cham_menu_(void)
         poom_arduboy_set_cursor(90, 56);
         (void)poom_arduboy_print(F("B:BACK"));
     }
+    menu_nfc_draw_scrollbar_((int)first, 3, (int)CHAM_MENU_COUNT);
     poom_arduboy_display();
 }
 
@@ -7109,6 +7167,11 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                 s_state = MENU_NFC_STATE_MAIN;
             }
         }
+        else if(s_state == MENU_NFC_STATE_CHAM_SEND_FOLDER)
+        {
+            s_cham_send_active = false;
+            s_state = MENU_NFC_STATE_CHAM_MENU;
+        }
         else if(s_state == MENU_NFC_STATE_CHAM_SLOT)
         {
             s_state = MENU_NFC_STATE_CHAM_MENU;
@@ -7158,10 +7221,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             s_menu_nfc_scan_cancel_requested = true;
             if(s_cham_send_active && (s_state == MENU_NFC_STATE_AMIIBO_LIST))
             {
-                /* SEND A TAG was launched from the Chameleon Console, so B
-                 * returns there, not into the Amiibo menu. */
-                s_cham_send_active = false;
-                s_state = MENU_NFC_STATE_CHAM_MENU;
+                /* SEND A TAG file list: B returns to the folder picker. */
+                s_state = MENU_NFC_STATE_CHAM_SEND_FOLDER;
             }
             else
             {
@@ -7799,6 +7860,33 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         return;
     }
 
+    if(s_state == MENU_NFC_STATE_CHAM_SEND_FOLDER)
+    {
+        if((ev.button == BTN_UP) && (s_cham_send_folder > 0U))
+        {
+            s_cham_send_folder--;
+        }
+        else if((ev.button == BTN_DOWN) && ((s_cham_send_folder + 1U) < 2U))
+        {
+            s_cham_send_folder++;
+        }
+        else if(ev.button == BTN_A)
+        {
+            s_cham_send_is_amiibo = (s_cham_send_folder == 0U);
+            if(s_cham_send_is_amiibo)
+            {
+                menu_nfc_amiibo_load_files_();
+            }
+            else
+            {
+                menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_NFC_DUMP);
+            }
+            s_state = MENU_NFC_STATE_AMIIBO_LIST;
+        }
+        menu_nfc_request_redraw_();
+        return;
+    }
+
     if(s_state == MENU_NFC_STATE_CHAM_MENU)
     {
         if(ev.button == BTN_UP)
@@ -7861,24 +7949,20 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                 }
                 else if(pick == 1U)
                 {
-                    /* SEND A TAG: browse the saved NFC tags on the SD card
-                     * (the /nfc folder, same list as EMULATE from SD), then
-                     * send the chosen tag to a Chameleon slot. The picker reuses
-                     * the AMIIBO_LIST state, but s_cham_send_active routes the
-                     * pick to the Chameleon send rather than POOM emulation.
-                     * Shut the BLE link (and its heavy stack buffers) down first
-                     * to free memory before the picker allocates; the send
-                     * reopens the link itself. The picker's own allocation also
-                     * falls back to internal RAM, so a slow PSRAM reclaim here no
-                     * longer shows "Out of memory". */
+                    /* SEND A TAG: open the folder picker first (Amiibo folder or
+                     * NFC tags folder), then browse and send the chosen file to a
+                     * Chameleon slot. s_cham_send_active routes the pick to the
+                     * Chameleon send rather than POOM emulation. Close the BLE link
+                     * first to free memory before the picker allocates; the send
+                     * reopens it. ctx_acquire falls back to internal RAM if PSRAM
+                     * is momentarily short. */
                     chameleon_link_close();
                     s_cham_link_used = false;
                     if(menu_nfc_amiibo_ctx_acquire_())
                     {
                         s_cham_send_active = true;
-                        s_cham_send_commit = true;
-                        menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_NFC_DUMP);
-                        s_state = MENU_NFC_STATE_AMIIBO_LIST;
+                        s_cham_send_folder = 0U;
+                        s_state = MENU_NFC_STATE_CHAM_SEND_FOLDER;
                     }
                     else
                     {
@@ -7905,19 +7989,14 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
     if(s_state == MENU_NFC_STATE_AMIIBO_SLOT)
     {
-        if(ev.button == BTN_UP)
+        if((ev.button == BTN_UP) || (ev.button == BTN_RIGHT))
         {
             s_cham_slot = (uint8_t)((s_cham_slot + 1U) % CHAMELEON_LINK_SLOT_COUNT);
         }
-        else if(ev.button == BTN_DOWN)
+        else if((ev.button == BTN_DOWN) || (ev.button == BTN_LEFT))
         {
             s_cham_slot = (uint8_t)((s_cham_slot + CHAMELEON_LINK_SLOT_COUNT - 1U) %
                                     CHAMELEON_LINK_SLOT_COUNT);
-        }
-        else if((ev.button == BTN_LEFT) || (ev.button == BTN_RIGHT))
-        {
-            /* Toggle Save (persist to the slot) vs Temp (live, non-destructive). */
-            s_cham_send_commit = !s_cham_send_commit;
         }
         else if(ev.button == BTN_A)
         {
@@ -8227,6 +8306,7 @@ static void menu_nfc_ui_task_(void *arg)
                 case MENU_NFC_STATE_AMIIBO_SLOT:          menu_nfc_draw_amiibo_slot_(); break;
                 case MENU_NFC_STATE_AMIIBO_SENDING:       menu_nfc_draw_busy_progress_("TO CHAMELEON", "Starting", 0U, 4U); break;
                 case MENU_NFC_STATE_CHAM_MENU:            menu_nfc_draw_cham_menu_(); break;
+                case MENU_NFC_STATE_CHAM_SEND_FOLDER:     menu_nfc_draw_cham_send_folder_(); break;
                 case MENU_NFC_STATE_CHAM_SLOT_LOAD:       menu_nfc_draw_busy_progress_("READ SLOT", "Reading slots", 0U, 2U); break;
                 case MENU_NFC_STATE_CHAM_SLOT:            menu_nfc_draw_cham_slot_(); break;
                 case MENU_NFC_STATE_CHAM_READING:         menu_nfc_draw_busy_progress_("READ SLOT", "Starting", 0U, 3U); break;

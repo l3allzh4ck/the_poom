@@ -1259,7 +1259,6 @@ static bool cham_tag_load_(const char *path, cham_tag_t *tag)
 chameleon_link_result_t chameleon_link_send_tag(const char *abs_path,
                                                 uint8_t slot,
                                                 const char *nick,
-                                                bool save,
                                                 chameleon_link_progress_cb_t progress,
                                                 chameleon_link_cancel_cb_t cancel,
                                                 void *ctx)
@@ -1408,10 +1407,7 @@ chameleon_link_result_t chameleon_link_send_tag(const char *abs_path,
         if(r != CHAMELEON_LINK_OK) goto done;
     }
 
-    /* The nickname write and the config-save are the only two steps that touch
-     * the Chameleon's flash. A temporary (save == false) send skips both, so it
-     * leaves the slot in working memory only and nothing is persisted. */
-    if(save && (nick != NULL) && (nick[0] != '\0'))
+    if((nick != NULL) && (nick[0] != '\0'))
     {
         uint8_t nick_buf[2U + CHAM_NICK_MAX];
         size_t n = strlen(nick);
@@ -1430,15 +1426,8 @@ chameleon_link_result_t chameleon_link_send_tag(const char *abs_path,
                            CHAM_SAVE_REPLY_TIMEOUT_MS);
     }
 
-    if(save)
-    {
-        cham_progress_(progress, ctx, "Saving", 4U, 4U);
-        r = cham_cmd_ok_(CHAM_CMD_SLOT_DATA_CONFIG_SAVE, NULL, 0U, CHAM_SAVE_REPLY_TIMEOUT_MS);
-    }
-    else
-    {
-        cham_progress_(progress, ctx, "Going live", 4U, 4U);
-    }
+    cham_progress_(progress, ctx, "Saving", 4U, 4U);
+    r = cham_cmd_ok_(CHAM_CMD_SLOT_DATA_CONFIG_SAVE, NULL, 0U, CHAM_SAVE_REPLY_TIMEOUT_MS);
 
 done:
     free(tag);
