@@ -6156,6 +6156,27 @@ static void menu_nfc_exit_(void)
 }
 
 /**
+ * @brief Moves a list selection by one row, wrapping at the top and bottom.
+ *
+ * @param[in] selected Current selection (clamped into range first).
+ * @param[in] count Number of rows in the list.
+ * @param[in] delta -1 for up, +1 for down.
+ * @return New selection, or 0 when the list is empty.
+ */
+static int menu_nfc_wrap_step_(int selected, int count, int delta)
+{
+    if(count <= 0)
+    {
+        return 0;
+    }
+    if(selected < 0)
+    {
+        selected = 0;
+    }
+    return (int)poom_ui_list_step((size_t)selected, (size_t)count, delta, true);
+}
+
+/**
  * @brief Handles button events for this menu module.
  *
  * @param[in] msg Parameter passed to the helper.
@@ -6317,17 +6338,11 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if (ev.button == BTN_UP)
         {
-            if (s_opt > 0)
-            {
-                s_opt = (menu_nfc_opt_t)((int)s_opt - 1);
-            }
+            s_opt = (menu_nfc_opt_t)menu_nfc_wrap_step_((int)s_opt, (int)MENU_NFC_OPT_COUNT, -1);
         }
         else if (ev.button == BTN_DOWN)
         {
-            if (((int)s_opt + 1) < (int)MENU_NFC_OPT_COUNT)
-            {
-                s_opt = (menu_nfc_opt_t)((int)s_opt + 1);
-            }
+            s_opt = (menu_nfc_opt_t)menu_nfc_wrap_step_((int)s_opt, (int)MENU_NFC_OPT_COUNT, 1);
         }
         else if (ev.button == BTN_A)
         {
@@ -6389,13 +6404,15 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
     if(s_state == MENU_NFC_STATE_MIFARE_MENU)
     {
-        if((ev.button == BTN_UP) && (s_menu_nfc_mifare_menu_sel > 0U))
+        if(ev.button == BTN_UP)
         {
-            s_menu_nfc_mifare_menu_sel--;
+            s_menu_nfc_mifare_menu_sel =
+                (uint8_t)menu_nfc_wrap_step_((int)s_menu_nfc_mifare_menu_sel, 2, -1);
         }
-        else if((ev.button == BTN_DOWN) && (s_menu_nfc_mifare_menu_sel < 1U))
+        else if(ev.button == BTN_DOWN)
         {
-            s_menu_nfc_mifare_menu_sel++;
+            s_menu_nfc_mifare_menu_sel =
+                (uint8_t)menu_nfc_wrap_step_((int)s_menu_nfc_mifare_menu_sel, 2, 1);
         }
         else if(ev.button == BTN_A)
         {
@@ -6433,13 +6450,15 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
     if(s_state == MENU_NFC_STATE_AMIIBO_MENU)
     {
-        if((ev.button == BTN_UP) && (s_amiibo->menu_sel > 0U))
+        if(ev.button == BTN_UP)
         {
-            s_amiibo->menu_sel--;
+            s_amiibo->menu_sel = (uint8_t)menu_nfc_wrap_step_(
+                (int)s_amiibo->menu_sel, (int)MENU_NFC_AMIIBO_COUNT, -1);
         }
-        else if((ev.button == BTN_DOWN) && ((s_amiibo->menu_sel + 1U) < MENU_NFC_AMIIBO_COUNT))
+        else if(ev.button == BTN_DOWN)
         {
-            s_amiibo->menu_sel++;
+            s_amiibo->menu_sel = (uint8_t)menu_nfc_wrap_step_(
+                (int)s_amiibo->menu_sel, (int)MENU_NFC_AMIIBO_COUNT, 1);
         }
         else if(ev.button == BTN_A)
         {
@@ -6478,11 +6497,11 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if(ev.button == BTN_UP)
         {
-            s_amiibo->result_sel = 0U;
+            s_amiibo->result_sel = (uint8_t)menu_nfc_wrap_step_((int)s_amiibo->result_sel, 2, -1);
         }
         else if(ev.button == BTN_DOWN)
         {
-            s_amiibo->result_sel = 1U;
+            s_amiibo->result_sel = (uint8_t)menu_nfc_wrap_step_((int)s_amiibo->result_sel, 2, 1);
         }
         else if(ev.button == BTN_A)
         {
@@ -6535,12 +6554,12 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if(ev.button == BTN_UP)
         {
-            s_sd_dump_selected--;
+            s_sd_dump_selected = menu_nfc_wrap_step_(s_sd_dump_selected, s_sd_dump_count, -1);
             s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
         }
         else if(ev.button == BTN_DOWN)
         {
-            s_sd_dump_selected++;
+            s_sd_dump_selected = menu_nfc_wrap_step_(s_sd_dump_selected, s_sd_dump_count, 1);
             s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
         }
         else if(ev.button == BTN_A && s_sd_dump_selected >= 0 &&
@@ -6622,18 +6641,19 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if (ev.button == BTN_UP)
         {
-            if ((s_scan_meta != NULL) && (s_scan_meta->action_sel > 0U))
+            if (s_scan_meta != NULL)
             {
-                s_scan_meta->action_sel--;
+                s_scan_meta->action_sel = (uint8_t)menu_nfc_wrap_step_(
+                    (int)s_scan_meta->action_sel, (int)s_scan_meta->action_count, -1);
             }
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_DOWN)
         {
-            if((s_scan_meta != NULL) && (s_scan_meta->action_count > 0U) &&
-               ((uint8_t)(s_scan_meta->action_sel + 1U) < s_scan_meta->action_count))
+            if (s_scan_meta != NULL)
             {
-                s_scan_meta->action_sel++;
+                s_scan_meta->action_sel = (uint8_t)menu_nfc_wrap_step_(
+                    (int)s_scan_meta->action_sel, (int)s_scan_meta->action_count, 1);
             }
             menu_nfc_request_redraw_();
         }
@@ -6670,18 +6690,19 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if(ev.button == BTN_UP)
         {
-            if(s_scan_meta != NULL && s_scan_meta->emv_app_sel > 0U)
+            if(s_scan_meta != NULL)
             {
-                s_scan_meta->emv_app_sel--;
+                s_scan_meta->emv_app_sel = (uint8_t)menu_nfc_wrap_step_(
+                    (int)s_scan_meta->emv_app_sel, (int)s_scan_meta->emv_app_count, -1);
             }
             menu_nfc_request_redraw_();
         }
         else if(ev.button == BTN_DOWN)
         {
-            if(s_scan_meta != NULL &&
-               (uint8_t)(s_scan_meta->emv_app_sel + 1U) < s_scan_meta->emv_app_count)
+            if(s_scan_meta != NULL)
             {
-                s_scan_meta->emv_app_sel++;
+                s_scan_meta->emv_app_sel = (uint8_t)menu_nfc_wrap_step_(
+                    (int)s_scan_meta->emv_app_sel, (int)s_scan_meta->emv_app_count, 1);
             }
             menu_nfc_request_redraw_();
         }
@@ -6704,18 +6725,14 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if (ev.button == BTN_UP)
         {
-            if (s_emu_source_sel > 0)
-            {
-                s_emu_source_sel = (menu_nfc_emu_source_t)((int)s_emu_source_sel - 1);
-            }
+            s_emu_source_sel = (menu_nfc_emu_source_t)menu_nfc_wrap_step_(
+                (int)s_emu_source_sel, (int)MENU_NFC_EMU_SRC_COUNT, -1);
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_DOWN)
         {
-            if (((int)s_emu_source_sel + 1) < (int)MENU_NFC_EMU_SRC_COUNT)
-            {
-                s_emu_source_sel = (menu_nfc_emu_source_t)((int)s_emu_source_sel + 1);
-            }
+            s_emu_source_sel = (menu_nfc_emu_source_t)menu_nfc_wrap_step_(
+                (int)s_emu_source_sel, (int)MENU_NFC_EMU_SRC_COUNT, 1);
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_A)
@@ -6751,12 +6768,12 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if (ev.button == BTN_UP)
         {
-            s_store_selected--;
+            s_store_selected = menu_nfc_wrap_step_(s_store_selected, (int)s_store_cache.count, -1);
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_DOWN)
         {
-            s_store_selected++;
+            s_store_selected = menu_nfc_wrap_step_(s_store_selected, (int)s_store_cache.count, 1);
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_RIGHT)
@@ -6778,12 +6795,12 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if (ev.button == BTN_UP)
         {
-            s_store_selected--;
+            s_store_selected = menu_nfc_wrap_step_(s_store_selected, (int)s_store_cache.count, -1);
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_DOWN)
         {
-            s_store_selected++;
+            s_store_selected = menu_nfc_wrap_step_(s_store_selected, (int)s_store_cache.count, 1);
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_A)
@@ -6797,12 +6814,12 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if (ev.button == BTN_UP)
         {
-            s_sd_dump_selected--;
+            s_sd_dump_selected = menu_nfc_wrap_step_(s_sd_dump_selected, s_sd_dump_count, -1);
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_DOWN)
         {
-            s_sd_dump_selected++;
+            s_sd_dump_selected = menu_nfc_wrap_step_(s_sd_dump_selected, s_sd_dump_count, 1);
             menu_nfc_request_redraw_();
         }
         else if (ev.button == BTN_A)
@@ -6838,12 +6855,12 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         if(ev.button == BTN_UP)
         {
-            s_sd_dump_selected--;
+            s_sd_dump_selected = menu_nfc_wrap_step_(s_sd_dump_selected, s_sd_dump_count, -1);
             menu_nfc_request_redraw_();
         }
         else if(ev.button == BTN_DOWN)
         {
-            s_sd_dump_selected++;
+            s_sd_dump_selected = menu_nfc_wrap_step_(s_sd_dump_selected, s_sd_dump_count, 1);
             menu_nfc_request_redraw_();
         }
         else if(ev.button == BTN_A && s_sd_dump_selected >= 0 &&
