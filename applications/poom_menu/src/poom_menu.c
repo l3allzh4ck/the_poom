@@ -71,6 +71,7 @@
 #include "menu_poom_wifi_arp.h"
 #include "menu_poom_wifi_scan.h"
 #include "menu_wifi_profiles.h"
+#include "menu_speed_test.h"
 #include "menu_scanner_core.h"
 #include "menu_spectrum.h"
 #include "menu_device_inspector.h"
@@ -1094,6 +1095,18 @@ static void action_wifi_profiles_(void)
 }
 
 /**
+ * @brief Internal helper for `action_speed_test`.
+ *
+ * @return void
+ */
+static void action_speed_test_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_speed_test_show();
+}
+
+/**
  * @brief Internal helper for `action_nfc_tune`.
  *
  * @return void
@@ -1321,6 +1334,7 @@ static const poom_menu_item_t s_apps_beast[] = {
 #endif
     {"WARDRIVING NODE", action_wardrive_node_},
     {"SCAN NET", action_arp_},
+    {"SPEED TEST", action_speed_test_},
     {"SECURITY AUDIT", action_security_audit_},
 #if CONFIG_SOC_IEEE802154_SUPPORTED && CONFIG_IEEE802154_ENABLED
     {"ZB PENTEST", action_zigbee_pentest_},
