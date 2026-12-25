@@ -2,7 +2,7 @@
 // Copyright (c) 2026 THE POOM
 
 /*
- * SPEED TEST v1.2.0: joins a saved Wi-Fi profile and measures what the
+ * SPEED TEST v1.2.1: joins a saved Wi-Fi profile and measures what the
  * network gives the POOM itself, laid out like the classic web speed tests:
  *
  *   pick network -> connect + look up ISP and server -> GO screen
@@ -20,7 +20,11 @@
  * HTTPS certificate checks need the right date, and the POOM has no
  * battery-backed clock, so after joining the clock is set over NTP, or from
  * a server's Date header when NTP is blocked. If the server still can't be
- * reached, the error screen says which step failed (DNS, clock, certificate,
+ * The firmware's certificate bundle may not hold the root that Cloudflare's
+ * certificate chains to (seen as mbedTLS -0x3000 from the bundle's verify
+ * callback), so on that failure the app retries with its own short list of
+ * the public roots Cloudflare uses (menu_speed_test_roots.h). If it still
+ * can't be reached, the error screen says which step failed (DNS, clock, certificate,
  * timeout, HTTP status) and shows the IP, gateway and DNS server.
  *
  * Two tasks: the UI task owns the display, buttons and state; worker tasks
@@ -28,6 +32,7 @@
  */
 
 #include "menu_speed_test.h"
+#include "menu_speed_test_roots.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -43,7 +48,9 @@
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "esp_tls_errors.h"
@@ -60,6 +67,18 @@
 #include "poom_wifi_profile_store.h"
 
 #define SPEED_TEST_RESUME_TOPIC "poom/menu/resume"
+
+/* Debug build: everything the test does is printed on the serial port. */
+static const char *const SPEED_TAG = "speedtest";
+
+static void speed_log_heap_(const char *where)
+{
+    ESP_LOGW(SPEED_TAG, "[%s] heap internal free=%u largest=%u, psram free=%u largest=%u", where,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+}
 
 #ifndef BTN_A
 #define BTN_A (0U)
@@ -190,6 +209,11 @@ typedef struct
     int http_status;
     int tls_code;
     int tls_flags;
+    int err;
+    int tls_err;
+    int sock_errno;
+    bool http_plain_ok;
+    int http_plain_status;
 } speed_test_diag_t;
 
 typedef enum
@@ -262,6 +286,14 @@ static uint32_t s_probe_ms[SPEED_TEST_PROBES_MAX];
 static speed_test_run_t s_run;
 static speed_test_info_t s_info;
 static speed_test_diag_t s_diag;
+/* false: firmware certificate bundle; true: the app's own root list. */
+static volatile bool s_use_own_roots = false;
+/* TLS error read (and so cleared) by speed_tls_untrusted_, kept for the
+ * error screen when no retry followed. */
+static bool s_tls_stash_valid = false;
+static int s_tls_stash_err = 0;
+static int s_tls_stash_code = 0;
+static int s_tls_stash_flags = 0;
 static speed_test_ui_t s_ui = SPEED_UI_PICK;
 static uint8_t s_result_page = 0U;
 static float s_needle = 0.0f;
@@ -547,6 +579,9 @@ static speed_test_err_t speed_wifi_join_(void)
             s_diag.dns = dns_info.ip.u_addr.ip4.addr;
         }
     }
+    ESP_LOGW(SPEED_TAG, "joined: ip=%08x gw=%08x dns=%08x rssi=%d ch=%u",
+             (unsigned)s_diag.ip, (unsigned)s_diag.gw, (unsigned)s_diag.dns,
+             (int)s_info.rssi, (unsigned)s_info.channel);
     (void)snprintf(s_joined_ssid, sizeof(s_joined_ssid), "%.32s", s_ssid);
     s_joined = true;
     /* Give DHCP's DNS servers a moment to settle before the first lookup. */
@@ -560,16 +595,49 @@ static speed_test_err_t speed_wifi_join_(void)
 
 static esp_http_client_handle_t speed_http_new_(const char *url, esp_http_client_method_t method, int timeout_ms)
 {
-    const esp_http_client_config_t config = {
+    esp_http_client_config_t config = {
         .url = url,
         .method = method,
         .timeout_ms = timeout_ms,
         .buffer_size = 2048,
         .buffer_size_tx = 1024,
-        .user_agent = "POOM-SpeedTest/1.2",
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .user_agent = "POOM-SpeedTest/1.2.1",
     };
+    if(s_use_own_roots)
+    {
+        config.cert_pem = s_speed_test_roots_pem;
+    }
+    else
+    {
+        config.crt_bundle_attach = esp_crt_bundle_attach;
+    }
     return esp_http_client_init(&config);
+}
+
+/* True when the handshake failed because no trusted root was found:
+ * the bundle's verify callback reports MBEDTLS_ERR_X509_FATAL_ERROR, a plain
+ * chain check reports CERT_VERIFY_FAILED with the NOT_TRUSTED flag. */
+static bool speed_tls_untrusted_(esp_http_client_handle_t h)
+{
+    int code = 0;
+    int flags = 0;
+    if(h == NULL)
+    {
+        return false;
+    }
+    s_tls_stash_err = (int)esp_http_client_get_and_clear_last_tls_error(h, &code, &flags);
+    s_tls_stash_code = code;
+    s_tls_stash_flags = flags;
+    s_tls_stash_valid = true;
+    if((code == MBEDTLS_ERR_X509_FATAL_ERROR) || (code == -MBEDTLS_ERR_X509_FATAL_ERROR) ||
+       ((flags & MBEDTLS_X509_BADCERT_NOT_TRUSTED) != 0))
+    {
+        ESP_LOGW(SPEED_TAG, "certificate not trusted by %s (tls_code=-0x%x flags=0x%x)",
+                 s_use_own_roots ? "own roots" : "bundle",
+                 (unsigned)((code < 0) ? -code : code), (unsigned)flags);
+        return true;
+    }
+    return false;
 }
 
 static void speed_http_free_(esp_http_client_handle_t h)
@@ -656,7 +724,7 @@ static bool speed_clock_from_http_(void)
         .disable_auto_redirect = true,
         .event_handler = speed_date_header_evt_,
         .user_data = &server_time,
-        .user_agent = "POOM-SpeedTest/1.2",
+        .user_agent = "POOM-SpeedTest/1.2.1",
     };
     esp_http_client_handle_t h = esp_http_client_init(&config);
     if(h == NULL)
@@ -679,14 +747,46 @@ static void speed_sync_clock_(void)
     if(time(NULL) >= SPEED_TEST_VALID_TIME)
     {
         s_diag.clock_ok = true;
+        ESP_LOGW(SPEED_TAG, "clock already set: %lld", (long long)time(NULL));
         return;
     }
-    if((poom_game_store_sync_time() == ESP_OK) && (time(NULL) >= SPEED_TEST_VALID_TIME))
+    const esp_err_t ntp = poom_game_store_sync_time();
+    ESP_LOGW(SPEED_TAG, "ntp: %s, time=%lld", esp_err_to_name(ntp), (long long)time(NULL));
+    if((ntp == ESP_OK) && (time(NULL) >= SPEED_TEST_VALID_TIME))
     {
         s_diag.clock_ok = true;
         return;
     }
     s_diag.clock_ok = speed_clock_from_http_() && (time(NULL) >= SPEED_TEST_VALID_TIME);
+    ESP_LOGW(SPEED_TAG, "http date fallback: %s, time=%lld", s_diag.clock_ok ? "ok" : "failed", (long long)time(NULL));
+}
+
+/* Plain-HTTP reach check (no TLS) to tell a TLS problem from a network one. */
+static void speed_check_plain_http_(void)
+{
+    time_t ignored = 0;
+    const esp_http_client_config_t config = {
+        .url = SPEED_TEST_URL_DATE,
+        .method = HTTP_METHOD_GET,
+        .timeout_ms = SPEED_TEST_HTTP_TIMEOUT,
+        .buffer_size = 1024,
+        .buffer_size_tx = 512,
+        .disable_auto_redirect = true,
+        .event_handler = speed_date_header_evt_,
+        .user_data = &ignored,
+        .user_agent = "POOM-SpeedTest/1.2.1",
+    };
+    esp_http_client_handle_t h = esp_http_client_init(&config);
+    if(h == NULL)
+    {
+        return;
+    }
+    const esp_err_t err = esp_http_client_perform(h);
+    s_diag.http_plain_status = esp_http_client_get_status_code(h);
+    s_diag.http_plain_ok = (err == ESP_OK) && (s_diag.http_plain_status > 0);
+    ESP_LOGW(SPEED_TAG, "plain http check: err=%s status=%d errno=%d",
+             esp_err_to_name(err), s_diag.http_plain_status, esp_http_client_get_errno(h));
+    speed_http_free_(h);
 }
 
 /* Records why an HTTPS request to the test server failed. */
@@ -700,9 +800,25 @@ static void speed_note_failure_(esp_http_client_handle_t h, esp_err_t err)
     {
         tls = esp_http_client_get_and_clear_last_tls_error(h, &code, &flags);
         s_diag.http_status = esp_http_client_get_status_code(h);
+        s_diag.sock_errno = esp_http_client_get_errno(h);
+        if((tls == ESP_OK) && (code == 0) && (flags == 0) && s_tls_stash_valid)
+        {
+            tls = (esp_err_t)s_tls_stash_err;
+            code = s_tls_stash_code;
+            flags = s_tls_stash_flags;
+        }
     }
+    s_tls_stash_valid = false;
     s_diag.tls_code = code;
     s_diag.tls_flags = flags;
+    s_diag.err = (int)err;
+    s_diag.tls_err = (int)tls;
+    ESP_LOGE(SPEED_TAG, "https failed: err=%s (0x%x) tls_err=0x%x tls_code=-0x%x flags=0x%x status=%d errno=%d time=%lld",
+             esp_err_to_name(err), (unsigned)err, (unsigned)tls,
+             (unsigned)((code < 0) ? -code : code), (unsigned)flags,
+             s_diag.http_status, s_diag.sock_errno, (long long)time(NULL));
+    speed_log_heap_("https failed");
+    speed_check_plain_http_();
 
     if((err == ESP_OK) && (s_diag.http_status != 200) && (s_diag.http_status != 0))
     {
@@ -751,9 +867,25 @@ static void speed_fetch_meta_(void)
         return;
     }
     h = speed_http_new_(SPEED_TEST_URL_META, HTTP_METHOD_GET, SPEED_TEST_HTTP_TIMEOUT);
-    if((h == NULL) || (esp_http_client_open(h, 0) != ESP_OK) ||
-       (esp_http_client_fetch_headers(h) < 0) || (esp_http_client_get_status_code(h) != 200))
+    speed_log_heap_("meta");
+    bool opened = (h != NULL) && (esp_http_client_open(h, 0) == ESP_OK);
+    if(!opened && (h != NULL) && !s_use_own_roots && speed_tls_untrusted_(h))
     {
+        /* The bundle can't vouch for the server: switch to our own roots. */
+        speed_http_free_(h);
+        s_use_own_roots = true;
+        h = speed_http_new_(SPEED_TEST_URL_META, HTTP_METHOD_GET, SPEED_TEST_HTTP_TIMEOUT);
+        opened = (h != NULL) && (esp_http_client_open(h, 0) == ESP_OK);
+    }
+    if(!opened || (esp_http_client_fetch_headers(h) < 0) || (esp_http_client_get_status_code(h) != 200))
+    {
+        int code = 0;
+        int flags = 0;
+        const esp_err_t tls = (h != NULL) ? esp_http_client_get_and_clear_last_tls_error(h, &code, &flags) : ESP_OK;
+        ESP_LOGE(SPEED_TAG, "meta failed: status=%d tls_err=0x%x tls_code=-0x%x flags=0x%x errno=%d",
+                 (h != NULL) ? esp_http_client_get_status_code(h) : -1, (unsigned)tls,
+                 (unsigned)((code < 0) ? -code : code), (unsigned)flags,
+                 (h != NULL) ? esp_http_client_get_errno(h) : 0);
         goto end;
     }
     while(used < SPEED_TEST_META_MAX)
@@ -766,6 +898,7 @@ static void speed_fetch_meta_(void)
         used += n;
     }
     body[used] = '\0';
+    ESP_LOGW(SPEED_TAG, "meta ok: %d bytes", used);
 
     cJSON *root = cJSON_Parse(body);
     if(root != NULL)
@@ -884,7 +1017,21 @@ static bool speed_measure_ping_(void)
         return false;
     }
     {
-        const esp_err_t warm = esp_http_client_perform(h);
+        esp_err_t warm = esp_http_client_perform(h);
+        if((warm != ESP_OK) && !s_use_own_roots && speed_tls_untrusted_(h))
+        {
+            /* The bundle can't vouch for the server: switch to our own roots. */
+            speed_http_free_(h);
+            s_use_own_roots = true;
+            s_tls_stash_valid = false;
+            h = speed_http_new_(SPEED_TEST_URL_PING, HTTP_METHOD_GET, SPEED_TEST_HTTP_TIMEOUT);
+            if(h == NULL)
+            {
+                s_diag.kind = (uint8_t)SPEED_NET_MEM;
+                return false;
+            }
+            warm = esp_http_client_perform(h);
+        }
         if((warm != ESP_OK) || (esp_http_client_get_status_code(h) != 200))
         {
             speed_note_failure_(h, warm);
@@ -1763,7 +1910,7 @@ static void speed_draw_result_details_(void)
     speed_tiny_(34, 36, line);
 
     speed_tiny_(2, 44, "TEST");
-    speed_tiny_(34, 44, "1 HTTPS STREAM");
+    speed_tiny_(34, 44, s_use_own_roots ? "1 HTTPS STREAM  CA:APP" : "1 HTTPS STREAM  CA:FW");
 
     poom_arduboy_draw_fast_hline(0, 58, ARDUBOY_WIDTH, WHITE);
     speed_tiny_(0, 59, "A:AGAIN");
@@ -1894,25 +2041,32 @@ static void speed_draw_error_(void)
     }
 
     poom_arduboy_clear();
-    speed_text_(4, 11, l1);
-    speed_text_(4, 20, l2);
+    speed_text_(4, 10, l1);
+    speed_text_(4, 19, l2);
     if(s_run.error == (uint8_t)SPEED_ERR_NET)
     {
         /* Network facts so the failure can be traced. */
         speed_fmt_ip_(ip, sizeof(ip), s_diag.ip);
         (void)snprintf(line, sizeof(line), "IP  %s", ip);
-        speed_tiny_(4, 31, line);
+        speed_tiny_(4, 29, line);
         speed_fmt_ip_(ip, sizeof(ip), s_diag.gw);
         (void)snprintf(line, sizeof(line), "GW  %s", ip);
-        speed_tiny_(4, 38, line);
+        speed_tiny_(4, 36, line);
         speed_fmt_ip_(ip, sizeof(ip), s_diag.dns);
         (void)snprintf(line, sizeof(line), "DNS %s", ip);
-        speed_tiny_(4, 45, line);
+        speed_tiny_(4, 43, line);
         if(detail[0] != '\0')
         {
-            speed_tiny_right_(124, 31, detail);
+            speed_tiny_right_(124, 29, detail);
         }
-        speed_tiny_right_(124, 45, s_diag.clock_ok ? "CLOCK OK" : "NO CLOCK");
+        speed_tiny_right_(124, 36, s_diag.http_plain_ok ? "HTTP OK" : "HTTP NO");
+        speed_tiny_right_(124, 43, s_diag.clock_ok ? "CLOCK OK" : "NO CLOCK");
+        char codes[64];
+        (void)snprintf(codes, sizeof(codes), "E%X T%X C-%X F%X S%d",
+                       (unsigned)s_diag.err, (unsigned)s_diag.tls_err,
+                       (unsigned)((s_diag.tls_code < 0) ? -s_diag.tls_code : s_diag.tls_code),
+                       (unsigned)s_diag.tls_flags, s_diag.sock_errno);
+        speed_tiny_(4, 50, codes);
     }
     else
     {
@@ -2178,6 +2332,7 @@ void menu_speed_test_show(void)
     s_active = true;
     s_exit_requested = false;
     s_cancel = false;
+    s_use_own_roots = false;
     s_pending_button = 0xFFU;
     s_frame = 0U;
 
