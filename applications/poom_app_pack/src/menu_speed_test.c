@@ -2,21 +2,28 @@
 // Copyright (c) 2026 THE POOM
 
 /*
- * SPEED TEST: joins a saved Wi-Fi profile and measures what the network gives
- * the POOM itself (ping, download, upload) against speed.cloudflare.com over
- * HTTPS. A single ESP32-C5 TLS stream tops out well below a laptop, so the
- * result card is labelled "POOM SPEED", not internet speed.
+ * SPEED TEST v1.1.0: joins a saved Wi-Fi profile and measures what the
+ * network gives the POOM itself, laid out like the classic web speed tests:
  *
- * Screens: saved-network picker -> live speedometer (needle, lit arc, big
- * number, rolling throughput graph) -> result card with counting numbers and
- * a five-bar rating that stamps in.
+ *   pick network -> connect + look up ISP and server -> GO screen
+ *   -> live run (PING / DOWN / UP row on top, big dial with a filling arc,
+ *      live number under the hub) -> results (download and upload with their
+ *      graphs, ping idle / under download / under upload, jitter), and a
+ *      details page (ISP, server, Wi-Fi, signal).
  *
- * Two tasks: the UI task owns the display, buttons and state; a worker task
- * does the blocking network work and only writes the shared progress fields.
+ * Everything runs against speed.cloudflare.com over HTTPS: /meta for the ISP
+ * and server, __down for ping and download, __up for upload. While data
+ * flows a second connection keeps pinging, which gives "loaded latency"
+ * (how much ping grows when the link is busy). A single ESP32-C5 TLS stream
+ * tops out well below a laptop, so the results say POOM speed.
+ *
+ * Two tasks: the UI task owns the display, buttons and state; worker tasks
+ * do the blocking network work and only write the shared progress fields.
  */
 
 #include "menu_speed_test.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_err.h"
 #include "esp_http_client.h"
@@ -46,6 +54,12 @@
 #ifndef BTN_B
 #define BTN_B (1U)
 #endif
+#ifndef BTN_LEFT
+#define BTN_LEFT (2U)
+#endif
+#ifndef BTN_RIGHT
+#define BTN_RIGHT (3U)
+#endif
 #ifndef BTN_UP
 #define BTN_UP (4U)
 #endif
@@ -60,25 +74,35 @@
 #define SPEED_TEST_UI_PRIO       (4U)
 #define SPEED_TEST_WORK_STACK    (8192U)
 #define SPEED_TEST_WORK_PRIO     (5U)
+#define SPEED_TEST_PROBE_STACK   (7168U)
+#define SPEED_TEST_PROBE_PRIO    (5U)
 #define SPEED_TEST_FRAME_MS      (50U)
 
+#define SPEED_TEST_URL_META      "https://speed.cloudflare.com/meta"
 #define SPEED_TEST_URL_PING      "https://speed.cloudflare.com/__down?bytes=0"
 #define SPEED_TEST_URL_DOWN      "https://speed.cloudflare.com/__down?bytes=25000000"
 #define SPEED_TEST_URL_UP        "https://speed.cloudflare.com/__up"
 #define SPEED_TEST_UP_TOTAL      (20000000)
 #define SPEED_TEST_CHUNK         (4096)
+#define SPEED_TEST_META_MAX      (1536)
 #define SPEED_TEST_HTTP_TIMEOUT  (6000)
+#define SPEED_TEST_PROBE_TIMEOUT (3000)
 
 #define SPEED_TEST_JOIN_MS       (20000)
-#define SPEED_TEST_PINGS         (5U)
+#define SPEED_TEST_PINGS         (8U)
+#define SPEED_TEST_PROBES_MAX    (32U)
+#define SPEED_TEST_PROBE_GAP_MS  (300U)
 #define SPEED_TEST_DOWN_US       (10000000LL)
 #define SPEED_TEST_UP_US         (8000000LL)
 #define SPEED_TEST_SAMPLE_US     (200000LL)
 #define SPEED_TEST_RAMP_US       (1000000LL)
 #define SPEED_TEST_SAMPLES_MAX   (60U)
 
-#define SPEED_TEST_GAUGE_MAX     (100.0f)
 #define SPEED_TEST_PI            (3.14159265f)
+/* Dial sweep: a half dial from 9 o'clock round to 3 o'clock, so the live
+ * number fits underneath it on a 64-pixel-high screen. */
+#define SPEED_TEST_DIAL_START    (180.0f)
+#define SPEED_TEST_DIAL_SWEEP    (180.0f)
 
 /* Wi-Fi disconnect reasons (wifi_err_reason_t values, kept numeric so the
  * file does not depend on enum names that move between IDF versions). */
@@ -99,6 +123,8 @@ typedef enum
 {
     SPEED_UI_PICK = 0,
     SPEED_UI_EMPTY,
+    SPEED_UI_JOIN,
+    SPEED_UI_READY,
     SPEED_UI_RUN,
     SPEED_UI_RESULT,
     SPEED_UI_ERROR,
@@ -125,21 +151,43 @@ typedef enum
     SPEED_ERR_CANCEL,
 } speed_test_err_t;
 
+typedef enum
+{
+    SPEED_JOB_JOIN = 0,
+    SPEED_JOB_TEST,
+} speed_test_job_t;
+
 typedef struct
 {
     volatile uint8_t phase;
     volatile uint8_t error;
     volatile bool finished;
     volatile float live;              /* Mbps, or ms during the ping step */
+    volatile bool have_ping;
+    volatile bool have_down;
+    volatile bool have_up;
     volatile uint16_t sample_count;
     float samples[SPEED_TEST_SAMPLES_MAX];
+    uint16_t down_count;
+    uint16_t up_count;
+    float down_samples[SPEED_TEST_SAMPLES_MAX];
+    float up_samples[SPEED_TEST_SAMPLES_MAX];
     float down_mbps;
     float up_mbps;                    /* < 0 when the upload failed */
-    uint32_t ping_ms;
+    uint32_t ping_ms;                 /* idle latency (median) */
     uint32_t jitter_ms;
+    uint32_t lat_down_ms;             /* latency while downloading, 0 = none */
+    uint32_t lat_up_ms;               /* latency while uploading, 0 = none */
+} speed_test_run_t;
+
+typedef struct
+{
+    char isp[48];
+    char iata[8];
+    char city[32];
     int8_t rssi;
     uint8_t channel;
-} speed_test_run_t;
+} speed_test_info_t;
 
 static char s_sbus_user[] = "menu_speed_test";
 static volatile bool s_active = false;
@@ -149,6 +197,7 @@ static volatile bool s_worker_running = false;
 static volatile uint8_t s_pending_button = 0xFFU;
 static bool s_buttons_subscribed = false;
 static TaskHandle_t s_ui_task = NULL;
+static speed_test_job_t s_job = SPEED_JOB_JOIN;
 
 static poom_wifi_profile_t *s_profiles = NULL;
 static uint16_t s_profile_count = 0U;
@@ -163,8 +212,16 @@ static bool s_joined = false;
 static volatile int32_t s_disc_reason = 0;
 static volatile bool s_disc_seen = false;
 
+/* Loaded-latency prober (second HTTPS connection while data flows). */
+static volatile bool s_probe_run = false;
+static volatile bool s_probe_alive = false;
+static volatile uint16_t s_probe_count = 0U;
+static uint32_t s_probe_ms[SPEED_TEST_PROBES_MAX];
+
 static speed_test_run_t s_run;
+static speed_test_info_t s_info;
 static speed_test_ui_t s_ui = SPEED_UI_PICK;
+static uint8_t s_result_page = 0U;
 static float s_needle = 0.0f;
 static int64_t s_result_t0 = 0;
 static bool s_chimed = false;
@@ -231,6 +288,44 @@ static float speed_mbps_(int64_t bytes, int64_t us)
     return (float)((double)bytes * 8.0 / (double)us);
 }
 
+/* Copies text for the compact 3x5 font: upper case, unsupported marks to
+ * spaces, repeated spaces folded, cut to max_chars. */
+static void speed_tiny_copy_(char *out, size_t out_len, const char *in, size_t max_chars)
+{
+    size_t n = 0U;
+    bool last_space = true;
+
+    if(out_len == 0U)
+    {
+        return;
+    }
+    if(max_chars >= out_len)
+    {
+        max_chars = out_len - 1U;
+    }
+    for(const char *p = (in != NULL) ? in : ""; (*p != '\0') && (n < max_chars); p++)
+    {
+        char c = (char)toupper((unsigned char)*p);
+        const bool ok = ((c >= 'A') && (c <= 'Z')) || ((c >= '0') && (c <= '9')) ||
+                        (c == '.') || (c == '-') || (c == ':') || (c == '/');
+        if(!ok)
+        {
+            c = ' ';
+        }
+        if((c == ' ') && last_space)
+        {
+            continue;
+        }
+        out[n++] = c;
+        last_space = (c == ' ');
+    }
+    while((n > 0U) && (out[n - 1U] == ' '))
+    {
+        n--;
+    }
+    out[n] = '\0';
+}
+
 static void speed_push_sample_(float v)
 {
     const uint16_t n = s_run.sample_count;
@@ -245,6 +340,27 @@ static void speed_reset_samples_(void)
 {
     s_run.sample_count = 0U;
     s_run.live = 0.0f;
+}
+
+/* Sorts in place (insertion sort, n <= 32) and returns the middle value. */
+static uint32_t speed_median_(uint32_t *v, uint16_t n)
+{
+    if(n == 0U)
+    {
+        return 0U;
+    }
+    for(uint16_t i = 1U; i < n; i++)
+    {
+        const uint32_t key = v[i];
+        uint16_t j = i;
+        while((j > 0U) && (v[j - 1U] > key))
+        {
+            v[j] = v[j - 1U];
+            j--;
+        }
+        v[j] = key;
+    }
+    return v[n / 2U];
 }
 
 /* =========================================================================
@@ -369,8 +485,8 @@ static speed_test_err_t speed_wifi_join_(void)
     (void)memset(&ap, 0, sizeof(ap));
     if(esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
     {
-        s_run.rssi = ap.rssi;
-        s_run.channel = ap.primary;
+        s_info.rssi = ap.rssi;
+        s_info.channel = ap.primary;
     }
     (void)snprintf(s_joined_ssid, sizeof(s_joined_ssid), "%.32s", s_ssid);
     s_joined = true;
@@ -380,25 +496,162 @@ static speed_test_err_t speed_wifi_join_(void)
 }
 
 /* =========================================================================
- * Measurements
+ * Network helpers
  * ========================================================================= */
 
-static esp_http_client_handle_t speed_http_new_(const char *url, esp_http_client_method_t method)
+static esp_http_client_handle_t speed_http_new_(const char *url, esp_http_client_method_t method, int timeout_ms)
 {
     const esp_http_client_config_t config = {
         .url = url,
         .method = method,
-        .timeout_ms = SPEED_TEST_HTTP_TIMEOUT,
+        .timeout_ms = timeout_ms,
         .buffer_size = 2048,
         .buffer_size_tx = 1024,
-        .user_agent = "POOM-SpeedTest/1.0",
+        .user_agent = "POOM-SpeedTest/1.1",
         .crt_bundle_attach = esp_crt_bundle_attach,
     };
     return esp_http_client_init(&config);
 }
 
-/* Latency: one warm-up request opens TLS, then each request on the same
- * kept-alive connection costs one round trip plus a tiny server reply. */
+static void speed_http_free_(esp_http_client_handle_t h)
+{
+    if(h != NULL)
+    {
+        (void)esp_http_client_close(h);
+        (void)esp_http_client_cleanup(h);
+    }
+}
+
+/* ISP name and test server (Cloudflare data centre) for the GO screen.
+ * Not fatal: the test still runs if this lookup fails. */
+static void speed_fetch_meta_(void)
+{
+    char *body = calloc(1U, (size_t)SPEED_TEST_META_MAX + 1U);
+    esp_http_client_handle_t h = NULL;
+    int used = 0;
+
+    if(body == NULL)
+    {
+        return;
+    }
+    h = speed_http_new_(SPEED_TEST_URL_META, HTTP_METHOD_GET, SPEED_TEST_HTTP_TIMEOUT);
+    if((h == NULL) || (esp_http_client_open(h, 0) != ESP_OK) ||
+       (esp_http_client_fetch_headers(h) < 0) || (esp_http_client_get_status_code(h) != 200))
+    {
+        goto end;
+    }
+    while(used < SPEED_TEST_META_MAX)
+    {
+        const int n = esp_http_client_read(h, body + used, SPEED_TEST_META_MAX - used);
+        if(n <= 0)
+        {
+            break;
+        }
+        used += n;
+    }
+    body[used] = '\0';
+
+    cJSON *root = cJSON_Parse(body);
+    if(root != NULL)
+    {
+        const cJSON *isp = cJSON_GetObjectItemCaseSensitive(root, "asOrganization");
+        const cJSON *colo = cJSON_GetObjectItemCaseSensitive(root, "colo");
+        if(cJSON_IsString(isp) && (isp->valuestring != NULL))
+        {
+            (void)snprintf(s_info.isp, sizeof(s_info.isp), "%.47s", isp->valuestring);
+        }
+        if(cJSON_IsObject(colo))
+        {
+            const cJSON *iata = cJSON_GetObjectItemCaseSensitive(colo, "iata");
+            const cJSON *city = cJSON_GetObjectItemCaseSensitive(colo, "city");
+            if(cJSON_IsString(iata) && (iata->valuestring != NULL))
+            {
+                (void)snprintf(s_info.iata, sizeof(s_info.iata), "%.7s", iata->valuestring);
+            }
+            if(cJSON_IsString(city) && (city->valuestring != NULL))
+            {
+                (void)snprintf(s_info.city, sizeof(s_info.city), "%.31s", city->valuestring);
+            }
+        }
+        else if(cJSON_IsString(colo) && (colo->valuestring != NULL))
+        {
+            (void)snprintf(s_info.iata, sizeof(s_info.iata), "%.7s", colo->valuestring);
+        }
+        cJSON_Delete(root);
+    }
+
+end:
+    speed_http_free_(h);
+    free(body);
+}
+
+/* =========================================================================
+ * Loaded latency: pings on a second connection while data flows
+ * ========================================================================= */
+
+static void speed_probe_task_(void *arg)
+{
+    (void)arg;
+    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_PING, HTTP_METHOD_GET, SPEED_TEST_PROBE_TIMEOUT);
+    bool warm = false;
+
+    while(s_probe_run && !s_cancel && (h != NULL))
+    {
+        const int64_t t0 = speed_now_us_();
+        const esp_err_t err = esp_http_client_perform(h);
+        const int64_t dt = speed_now_us_() - t0;
+        if((err == ESP_OK) && (esp_http_client_get_status_code(h) == 200))
+        {
+            /* The first request also pays for the TLS handshake: skip it. */
+            if(warm && s_probe_run && (s_probe_count < SPEED_TEST_PROBES_MAX))
+            {
+                s_probe_ms[s_probe_count] = (uint32_t)((dt + 500LL) / 1000LL);
+                s_probe_count = (uint16_t)(s_probe_count + 1U);
+            }
+            warm = true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(SPEED_TEST_PROBE_GAP_MS));
+    }
+
+    speed_http_free_(h);
+    s_probe_alive = false;
+    vTaskDelete(NULL);
+}
+
+static void speed_probe_start_(void)
+{
+    s_probe_count = 0U;
+    s_probe_run = true;
+    s_probe_alive = true;
+    if(xTaskCreate(speed_probe_task_, "speed_test_lat", SPEED_TEST_PROBE_STACK, NULL,
+                   SPEED_TEST_PROBE_PRIO, NULL) != pdPASS)
+    {
+        s_probe_run = false;
+        s_probe_alive = false;
+    }
+}
+
+/* Stops the prober and returns the median loaded latency (0 = none). */
+static uint32_t speed_probe_stop_(void)
+{
+    s_probe_run = false;
+    for(unsigned i = 0U; s_probe_alive && (i < 80U); i++)
+    {
+        vTaskDelay(pdMS_TO_TICKS(50U));
+    }
+    if(s_probe_alive)
+    {
+        return 0U; /* still stuck in a request; report no figure */
+    }
+    return speed_median_(s_probe_ms, s_probe_count);
+}
+
+/* =========================================================================
+ * Measurements
+ * ========================================================================= */
+
+/* Idle latency: one warm-up request opens TLS, then each request on the
+ * same kept-alive connection costs one round trip plus a tiny reply. */
 static bool speed_measure_ping_(void)
 {
     uint32_t times[SPEED_TEST_PINGS];
@@ -408,7 +661,7 @@ static bool speed_measure_ping_(void)
     s_run.phase = SPEED_PH_PING;
     speed_reset_samples_();
 
-    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_PING, HTTP_METHOD_GET);
+    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_PING, HTTP_METHOD_GET, SPEED_TEST_HTTP_TIMEOUT);
     if(h == NULL)
     {
         return false;
@@ -435,32 +688,24 @@ static bool speed_measure_ping_(void)
         times[got++] = ms;
         s_run.live = (float)ms;
         speed_push_sample_((float)ms);
-        vTaskDelay(pdMS_TO_TICKS(150U));
+        vTaskDelay(pdMS_TO_TICKS(120U));
     }
 
     if(got > 0U)
     {
-        uint32_t best = times[0];
         uint32_t jitter_sum = 0U;
-        for(unsigned i = 0U; i < got; i++)
+        for(unsigned i = 1U; i < got; i++)
         {
-            if(times[i] < best)
-            {
-                best = times[i];
-            }
-            if(i > 0U)
-            {
-                jitter_sum += (times[i] > times[i - 1U]) ? (times[i] - times[i - 1U]) : (times[i - 1U] - times[i]);
-            }
+            jitter_sum += (times[i] > times[i - 1U]) ? (times[i] - times[i - 1U]) : (times[i - 1U] - times[i]);
         }
-        s_run.ping_ms = best;
         s_run.jitter_ms = (got > 1U) ? (jitter_sum / (uint32_t)(got - 1U)) : 0U;
+        s_run.ping_ms = speed_median_(times, (uint16_t)got);
+        s_run.have_ping = true;
         ok = true;
     }
 
 end:
-    esp_http_client_close(h);
-    esp_http_client_cleanup(h);
+    speed_http_free_(h);
     return ok;
 }
 
@@ -515,6 +760,17 @@ static float speed_meter_result_(const speed_meter_t *m)
     return speed_mbps_(m->bytes, now - m->t_start);
 }
 
+static void speed_keep_samples_(float *dst, uint16_t *count)
+{
+    uint16_t n = s_run.sample_count;
+    if(n > SPEED_TEST_SAMPLES_MAX)
+    {
+        n = SPEED_TEST_SAMPLES_MAX;
+    }
+    (void)memcpy(dst, s_run.samples, (size_t)n * sizeof(float));
+    *count = n;
+}
+
 static bool speed_measure_down_(char *buf)
 {
     speed_meter_t m;
@@ -523,7 +779,7 @@ static bool speed_measure_down_(char *buf)
     s_run.phase = SPEED_PH_DOWN;
     speed_reset_samples_();
 
-    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_DOWN, HTTP_METHOD_GET);
+    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_DOWN, HTTP_METHOD_GET, SPEED_TEST_HTTP_TIMEOUT);
     if(h == NULL)
     {
         return false;
@@ -537,6 +793,7 @@ static bool speed_measure_down_(char *buf)
         goto end;
     }
 
+    speed_probe_start_();
     speed_meter_start_(&m);
     while(!s_cancel && ((speed_now_us_() - m.t_start) < SPEED_TEST_DOWN_US))
     {
@@ -550,12 +807,14 @@ static bool speed_measure_down_(char *buf)
     if(!s_cancel && (m.bytes > 65536))
     {
         s_run.down_mbps = speed_meter_result_(&m);
+        speed_keep_samples_(s_run.down_samples, &s_run.down_count);
+        s_run.have_down = true;
         ok = true;
     }
+    s_run.lat_down_ms = speed_probe_stop_();
 
 end:
-    esp_http_client_close(h);
-    esp_http_client_cleanup(h);
+    speed_http_free_(h);
     return ok;
 }
 
@@ -568,7 +827,7 @@ static bool speed_measure_up_(char *buf)
     speed_reset_samples_();
     (void)memset(buf, 0x5A, SPEED_TEST_CHUNK);
 
-    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_UP, HTTP_METHOD_POST);
+    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_UP, HTTP_METHOD_POST, SPEED_TEST_HTTP_TIMEOUT);
     if(h == NULL)
     {
         return false;
@@ -579,6 +838,7 @@ static bool speed_measure_up_(char *buf)
         goto end;
     }
 
+    speed_probe_start_();
     speed_meter_start_(&m);
     while(!s_cancel && (m.bytes < (int64_t)SPEED_TEST_UP_TOTAL) &&
           ((speed_now_us_() - m.t_start) < SPEED_TEST_UP_US))
@@ -599,6 +859,8 @@ static bool speed_measure_up_(char *buf)
     if(!s_cancel && (m.bytes > 65536))
     {
         s_run.up_mbps = speed_meter_result_(&m);
+        speed_keep_samples_(s_run.up_samples, &s_run.up_count);
+        s_run.have_up = true;
         ok = true;
         if(m.bytes >= (int64_t)SPEED_TEST_UP_TOTAL)
         {
@@ -606,10 +868,10 @@ static bool speed_measure_up_(char *buf)
             (void)esp_http_client_fetch_headers(h);
         }
     }
+    s_run.lat_up_ms = speed_probe_stop_();
 
 end:
-    esp_http_client_close(h);
-    esp_http_client_cleanup(h);
+    speed_http_free_(h);
     return ok;
 }
 
@@ -617,13 +879,7 @@ static void speed_worker_task_(void *arg)
 {
     (void)arg;
     speed_test_err_t err = SPEED_ERR_NONE;
-    char *buf = malloc(SPEED_TEST_CHUNK);
-
-    if(buf == NULL)
-    {
-        err = SPEED_ERR_MEM;
-        goto done;
-    }
+    char *buf = NULL;
 
     s_run.phase = SPEED_PH_CONNECT;
     err = speed_wifi_join_();
@@ -632,6 +888,21 @@ static void speed_worker_task_(void *arg)
         goto done;
     }
 
+    if(s_job == SPEED_JOB_JOIN)
+    {
+        (void)memset(s_info.isp, 0, sizeof(s_info.isp));
+        (void)memset(s_info.iata, 0, sizeof(s_info.iata));
+        (void)memset(s_info.city, 0, sizeof(s_info.city));
+        speed_fetch_meta_();
+        goto done;
+    }
+
+    buf = malloc(SPEED_TEST_CHUNK);
+    if(buf == NULL)
+    {
+        err = SPEED_ERR_MEM;
+        goto done;
+    }
     if(!speed_measure_ping_())
     {
         err = s_cancel ? SPEED_ERR_CANCEL : SPEED_ERR_NET;
@@ -661,27 +932,29 @@ done:
     vTaskDelete(NULL);
 }
 
-static void speed_start_run_(void)
+static void speed_start_job_(speed_test_job_t job)
 {
-    if(s_worker_running || (s_profiles == NULL) || (s_selected >= s_profile_count))
+    if(s_worker_running || s_probe_alive)
     {
         return;
     }
-    (void)snprintf(s_ssid, sizeof(s_ssid), "%.32s", s_profiles[s_selected].ssid);
-    (void)snprintf(s_pass, sizeof(s_pass), "%.63s", s_profiles[s_selected].pass);
-
-    const int8_t rssi = s_run.rssi;
-    const uint8_t channel = s_run.channel;
-    (void)memset(&s_run, 0, sizeof(s_run));
-    if(s_joined && (strcmp(s_joined_ssid, s_ssid) == 0))
+    if(job == SPEED_JOB_JOIN)
     {
-        s_run.rssi = rssi;
-        s_run.channel = channel;
+        if((s_profiles == NULL) || (s_selected >= s_profile_count))
+        {
+            return;
+        }
+        (void)snprintf(s_ssid, sizeof(s_ssid), "%.32s", s_profiles[s_selected].ssid);
+        (void)snprintf(s_pass, sizeof(s_pass), "%.63s", s_profiles[s_selected].pass);
     }
+
+    (void)memset(&s_run, 0, sizeof(s_run));
     s_run.phase = SPEED_PH_CONNECT;
+    s_job = job;
     s_cancel = false;
     s_needle = 0.0f;
     s_chimed = false;
+    s_result_page = 0U;
     s_worker_running = true;
     if(xTaskCreate(speed_worker_task_, "speed_test_net", SPEED_TEST_WORK_STACK, NULL,
                    SPEED_TEST_WORK_PRIO, NULL) != pdPASS)
@@ -690,11 +963,11 @@ static void speed_start_run_(void)
         s_run.error = (uint8_t)SPEED_ERR_MEM;
         s_run.finished = true;
     }
-    s_ui = SPEED_UI_RUN;
+    s_ui = (job == SPEED_JOB_JOIN) ? SPEED_UI_JOIN : SPEED_UI_RUN;
 }
 
 /* =========================================================================
- * Drawing
+ * Drawing helpers
  * ========================================================================= */
 
 static void speed_big_text_(int16_t x, int16_t y, const char *s)
@@ -712,387 +985,200 @@ static void speed_text_(int16_t x, int16_t y, const char *s)
     (void)poom_arduboy_print(s);
 }
 
+static void speed_tiny_(int16_t x, int16_t y, const char *s)
+{
+    poom_arduboy_draw_tiny_text(x, y, s, WHITE);
+}
+
+static void speed_tiny_right_(int16_t right_x, int16_t y, const char *s)
+{
+    speed_tiny_((int16_t)(right_x - poom_arduboy_tiny_text_width(s)), y, s);
+}
+
+static void speed_tiny_center_(int16_t cx, int16_t y, const char *s)
+{
+    speed_tiny_((int16_t)(cx - poom_arduboy_tiny_text_width(s) / 2), y, s);
+}
+
+/* 5x5 arrow (download points down, upload points up). */
 static void speed_arrow_(int16_t x, int16_t y, bool down)
 {
-    /* 7 px wide, 8 px tall arrow with a stem */
+    poom_arduboy_draw_fast_vline((int16_t)(x + 2), y, 5, WHITE);
     if(down)
     {
-        poom_arduboy_fill_rect((int16_t)(x + 2), y, 3, 4, WHITE);
-        poom_arduboy_fill_triangle(x, (int16_t)(y + 4), (int16_t)(x + 6), (int16_t)(y + 4),
-                                   (int16_t)(x + 3), (int16_t)(y + 7), WHITE);
+        poom_arduboy_draw_pixel(x, (int16_t)(y + 2), WHITE);
+        poom_arduboy_draw_pixel((int16_t)(x + 4), (int16_t)(y + 2), WHITE);
+        poom_arduboy_draw_pixel((int16_t)(x + 1), (int16_t)(y + 3), WHITE);
+        poom_arduboy_draw_pixel((int16_t)(x + 3), (int16_t)(y + 3), WHITE);
     }
     else
     {
-        poom_arduboy_fill_triangle(x, (int16_t)(y + 3), (int16_t)(x + 6), (int16_t)(y + 3),
-                                   (int16_t)(x + 3), y, WHITE);
-        poom_arduboy_fill_rect((int16_t)(x + 2), (int16_t)(y + 4), 3, 4, WHITE);
+        poom_arduboy_draw_pixel(x, (int16_t)(y + 2), WHITE);
+        poom_arduboy_draw_pixel((int16_t)(x + 4), (int16_t)(y + 2), WHITE);
+        poom_arduboy_draw_pixel((int16_t)(x + 1), (int16_t)(y + 1), WHITE);
+        poom_arduboy_draw_pixel((int16_t)(x + 3), (int16_t)(y + 1), WHITE);
     }
 }
 
-/* Inverted title band with step pips (ping, down, up) on the right. */
-static void speed_header_(const char *title, uint8_t phase)
+/* 6x5 ping badge: a tiny pulse trace. */
+static void speed_ping_icon_(int16_t x, int16_t y)
 {
-    speed_text_(2, 1, title);
-    for(uint8_t i = 0U; i < 3U; i++)
-    {
-        const int16_t px = (int16_t)(106 + i * 7);
-        const uint8_t step = (uint8_t)(SPEED_PH_PING + i);
-        if(phase > step)
-        {
-            poom_arduboy_fill_rect(px, 2, 5, 5, WHITE);
-        }
-        else if((phase == step) && ((s_frame / 4U) % 2U == 0U))
-        {
-            poom_arduboy_fill_rect(px, 2, 5, 5, WHITE);
-        }
-        else
-        {
-            poom_arduboy_draw_rect(px, 2, 5, 5, WHITE);
-        }
-    }
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 9, INVERT);
+    poom_arduboy_draw_pixel(x, (int16_t)(y + 3), WHITE);
+    poom_arduboy_draw_pixel((int16_t)(x + 1), (int16_t)(y + 3), WHITE);
+    poom_arduboy_draw_fast_vline((int16_t)(x + 2), y, 5, WHITE);
+    poom_arduboy_draw_pixel((int16_t)(x + 3), (int16_t)(y + 4), WHITE);
+    poom_arduboy_draw_fast_vline((int16_t)(x + 4), (int16_t)(y + 1), 3, WHITE);
+    poom_arduboy_draw_pixel((int16_t)(x + 5), (int16_t)(y + 3), WHITE);
 }
 
-static float speed_gauge_frac_(float mbps)
+static void speed_polar_(int16_t cx, int16_t cy, float r, float a, int16_t *x, int16_t *y)
 {
-    return sqrtf(speed_clampf_(mbps, 0.0f, SPEED_TEST_GAUGE_MAX) / SPEED_TEST_GAUGE_MAX);
+    *x = (int16_t)(cx + lroundf(r * cosf(a)));
+    *y = (int16_t)(cy - lroundf(r * sinf(a)));
 }
 
-/* Half-dial speedometer. frac 0 = needle hard left, 1 = hard right. */
-static void speed_draw_gauge_(int16_t cx, int16_t cy, int16_t r, float frac)
+static void speed_draw_wifi_icon_(int16_t cx, int16_t cy, unsigned arcs, unsigned step)
 {
-    static const float ticks[] = {0.0f, 1.0f, 5.0f, 10.0f, 25.0f, 50.0f, 100.0f};
-    const float needle_a = SPEED_TEST_PI * (1.0f - speed_clampf_(frac, 0.0f, 1.0f));
-
-    /* Outer rim plus a lit band that fills up to the needle. */
-    for(int deg = 0; deg <= 180; deg += 2)
-    {
-        const float a = (float)deg * SPEED_TEST_PI / 180.0f;
-        const float c = cosf(a);
-        const float s = sinf(a);
-        poom_arduboy_draw_pixel((int16_t)(cx + lroundf((float)r * c)),
-                                (int16_t)(cy - lroundf((float)r * s)), WHITE);
-        if(a >= needle_a)
-        {
-            for(int16_t k = 2; k <= 4; k++)
-            {
-                poom_arduboy_draw_pixel((int16_t)(cx + lroundf((float)(r - k) * c)),
-                                        (int16_t)(cy - lroundf((float)(r - k) * s)), WHITE);
-            }
-        }
-        else if((deg % 6) == 0)
-        {
-            poom_arduboy_draw_pixel((int16_t)(cx + lroundf((float)(r - 3) * c)),
-                                    (int16_t)(cy - lroundf((float)(r - 3) * s)), WHITE);
-        }
-    }
-
-    /* Ticks at 0, 1, 5, 10, 25, 50 and 100 Mbps poke out past the rim. */
-    for(size_t i = 0U; i < (sizeof(ticks) / sizeof(ticks[0])); i++)
-    {
-        const float a = SPEED_TEST_PI * (1.0f - speed_gauge_frac_(ticks[i]));
-        const float c = cosf(a);
-        const float s = sinf(a);
-        poom_arduboy_draw_line((int16_t)(cx + lroundf((float)(r + 1) * c)),
-                               (int16_t)(cy - lroundf((float)(r + 1) * s)),
-                               (int16_t)(cx + lroundf((float)(r + 3) * c)),
-                               (int16_t)(cy - lroundf((float)(r + 3) * s)), WHITE);
-    }
-
-    /* Needle: two lines for weight, then a hub. */
-    const float c = cosf(needle_a);
-    const float s = sinf(needle_a);
-    const int16_t tx = (int16_t)(cx + lroundf((float)(r - 6) * c));
-    const int16_t ty = (int16_t)(cy - lroundf((float)(r - 6) * s));
-    const int16_t ox = (int16_t)lroundf(s);
-    const int16_t oy = (int16_t)lroundf(c);
-    poom_arduboy_draw_line(cx, cy, tx, ty, WHITE);
-    poom_arduboy_draw_line((int16_t)(cx + ox), (int16_t)(cy + oy), tx, ty, WHITE);
-    poom_arduboy_draw_circle(cx, cy, 3, WHITE);
-    poom_arduboy_draw_circle(cx, cy, 2, WHITE);
-    poom_arduboy_fill_rect((int16_t)(cx - 1), (int16_t)(cy - 1), 3, 3, WHITE);
-    poom_arduboy_draw_pixel(cx, cy, BLACK);
-
-    poom_arduboy_draw_tiny_text((int16_t)(cx - r - 2), (int16_t)(cy + 3), "0", WHITE);
-    poom_arduboy_draw_tiny_text((int16_t)(cx + r - 9), (int16_t)(cy + 3), "100", WHITE);
-}
-
-/* Rolling throughput graph; the bars march left to right as time runs out. */
-static void speed_draw_graph_(int16_t x, int16_t y, int16_t w, int16_t h, bool dots)
-{
-    const uint16_t n = s_run.sample_count;
-    float peak = 1.0f;
-
-    poom_arduboy_draw_rect(x, y, w, h, WHITE);
-    for(uint16_t i = 0U; i < n; i++)
-    {
-        if(s_run.samples[i] > peak)
-        {
-            peak = s_run.samples[i];
-        }
-    }
-    peak *= 1.15f;
-
-    const int16_t inner_h = (int16_t)(h - 3);
-    const int16_t max_cols = (int16_t)(w - 2);
-    for(uint16_t i = 0U; (i < n) && ((int16_t)i < max_cols); i++)
-    {
-        int16_t bar = (int16_t)lroundf((s_run.samples[i] / peak) * (float)inner_h);
-        if(bar < 1)
-        {
-            bar = 1;
-        }
-        const int16_t bx = (int16_t)(x + 1 + (int16_t)i * (dots ? 10 : 1));
-        if(bx >= (int16_t)(x + w - 1))
-        {
-            break;
-        }
-        if(dots)
-        {
-            poom_arduboy_fill_rect(bx, (int16_t)(y + h - 2 - bar), 6, bar, WHITE);
-        }
-        else
-        {
-            poom_arduboy_draw_fast_vline(bx, (int16_t)(y + h - 1 - bar), bar, WHITE);
-        }
-    }
-
-    /* Blinking scan head at the next column while a step is running. */
-    if(!dots && (n < (uint16_t)max_cols) && ((s_frame / 3U) % 2U == 0U))
-    {
-        poom_arduboy_draw_fast_vline((int16_t)(x + 1 + (int16_t)n), (int16_t)(y + 1), (int16_t)(h - 2), WHITE);
-    }
-}
-
-static void speed_draw_wifi_icon_(int16_t cx, int16_t cy, unsigned arcs)
-{
+    int16_t x;
+    int16_t y;
     poom_arduboy_fill_rect((int16_t)(cx - 1), (int16_t)(cy - 1), 3, 3, WHITE);
     for(unsigned k = 1U; k <= arcs; k++)
     {
-        const float r = (float)(k * 5U);
-        for(int deg = 40; deg <= 140; deg += 4)
+        for(int deg = 40; deg <= 140; deg += 3)
         {
-            const float a = (float)deg * SPEED_TEST_PI / 180.0f;
-            poom_arduboy_draw_pixel((int16_t)(cx + lroundf(r * cosf(a))),
-                                    (int16_t)(cy - lroundf(r * sinf(a))), WHITE);
+            speed_polar_(cx, cy, (float)(k * step), (float)deg * SPEED_TEST_PI / 180.0f, &x, &y);
+            poom_arduboy_draw_pixel(x, y, WHITE);
         }
     }
 }
 
-static void speed_draw_run_(void)
+/* =========================================================================
+ * Dial: piecewise scale 0 1 5 10 20 30 50 75 100, marks evenly spaced
+ * ========================================================================= */
+
+static const float s_dial_marks[] = {0.0f, 1.0f, 5.0f, 10.0f, 20.0f, 30.0f, 50.0f, 75.0f, 100.0f};
+#define SPEED_DIAL_MARKS ((unsigned)(sizeof(s_dial_marks) / sizeof(s_dial_marks[0])))
+
+static float speed_dial_frac_(float mbps)
 {
-    const uint8_t phase = s_run.phase;
-    const float t = (float)s_frame * ((float)SPEED_TEST_FRAME_MS / 1000.0f);
-    float target;
-    char num[24];
+    const float v = speed_clampf_(mbps, 0.0f, 100.0f);
+    for(unsigned i = 1U; i < SPEED_DIAL_MARKS; i++)
+    {
+        if(v <= s_dial_marks[i])
+        {
+            const float seg = (v - s_dial_marks[i - 1U]) / (s_dial_marks[i] - s_dial_marks[i - 1U]);
+            return ((float)(i - 1U) + seg) / (float)(SPEED_DIAL_MARKS - 1U);
+        }
+    }
+    return 1.0f;
+}
 
-    poom_arduboy_clear();
+/* Angle in radians for a dial fraction (0 = left end, 1 = right end). */
+static float speed_dial_angle_(float frac)
+{
+    const float deg = SPEED_TEST_DIAL_START - SPEED_TEST_DIAL_SWEEP * speed_clampf_(frac, 0.0f, 1.0f);
+    return deg * SPEED_TEST_PI / 180.0f;
+}
 
-    if(s_cancel)
+static void speed_draw_dial_(int16_t cx, int16_t cy, int16_t r, float frac)
+{
+    static const char *const labels[] = {"0", "1", "5", "10", "20", "30", "50", "75", "100"};
+    const float fill = speed_clampf_(frac, 0.0f, 1.0f);
+    int16_t x;
+    int16_t y;
+
+    /* Track: thin ring with dotted inner edge; filled part: thick solid
+     * band from zero up to the needle. */
+    for(int step = 0; step <= 120; step++)
     {
-        speed_header_("STOPPING", phase);
-    }
-    else if(phase == SPEED_PH_CONNECT)
-    {
-        speed_header_("CONNECTING", phase);
-    }
-    else if(phase == SPEED_PH_PING)
-    {
-        speed_header_("PING", phase);
-    }
-    else if(phase == SPEED_PH_DOWN)
-    {
-        speed_header_("DOWNLOAD", phase);
-    }
-    else
-    {
-        speed_header_("UPLOAD", phase);
+        const float f = (float)step / 120.0f;
+        const float a = speed_dial_angle_(f);
+        if(f <= fill)
+        {
+            for(int16_t k = 0; k <= 3; k++)
+            {
+                speed_polar_(cx, cy, (float)(r - k), a, &x, &y);
+                poom_arduboy_draw_pixel(x, y, WHITE);
+            }
+        }
+        else
+        {
+            speed_polar_(cx, cy, (float)r, a, &x, &y);
+            poom_arduboy_draw_pixel(x, y, WHITE);
+            if((step % 3) == 0)
+            {
+                speed_polar_(cx, cy, (float)(r - 3), a, &x, &y);
+                poom_arduboy_draw_pixel(x, y, WHITE);
+            }
+        }
     }
 
-    /* Needle: revs gently while joining and pinging, tracks the live speed
-     * while data flows, and always eases so it swings instead of jumping. */
-    if((phase == SPEED_PH_DOWN) || (phase == SPEED_PH_UP))
+    /* Scale labels just outside the ring. */
+    for(unsigned i = 0U; i < SPEED_DIAL_MARKS; i++)
     {
-        target = speed_gauge_frac_(s_run.live);
-        target += 0.01f * sinf(t * 23.0f); /* a little needle shiver */
+        const float a = speed_dial_angle_((float)i / (float)(SPEED_DIAL_MARKS - 1U));
+        speed_polar_(cx, cy, (float)(r + 5), a, &x, &y);
+        const int16_t w = poom_arduboy_tiny_text_width(labels[i]);
+        speed_tiny_((int16_t)(x - w / 2), (int16_t)(y - 2), labels[i]);
     }
-    else
-    {
-        target = 0.18f + 0.14f * (0.5f + 0.5f * sinf(t * 4.0f));
-    }
-    s_needle += (target - s_needle) * 0.22f;
-    speed_draw_gauge_(31, 55, 27, s_needle);
 
-    if(phase == SPEED_PH_CONNECT)
+    /* Needle: tapered wedge from the hub. */
+    const float a = speed_dial_angle_(fill);
+    int16_t tx;
+    int16_t ty;
+    int16_t bx1;
+    int16_t by1;
+    int16_t bx2;
+    int16_t by2;
+    speed_polar_(cx, cy, (float)(r - 5), a, &tx, &ty);
+    speed_polar_(cx, cy, 2.5f, a + SPEED_TEST_PI / 2.0f, &bx1, &by1);
+    speed_polar_(cx, cy, 2.5f, a - SPEED_TEST_PI / 2.0f, &bx2, &by2);
+    poom_arduboy_fill_triangle(tx, ty, bx1, by1, bx2, by2, WHITE);
+    poom_arduboy_draw_circle(cx, cy, 3, WHITE);
+    poom_arduboy_draw_pixel(cx, cy, BLACK);
+}
+
+/* Area graph scaled to its own peak: solid top edge, dithered fill. */
+static void speed_draw_area_(int16_t x, int16_t y, int16_t w, int16_t h,
+                             const float *v, uint16_t n, float reveal)
+{
+    float peak = 0.5f;
+
+    poom_arduboy_draw_fast_hline(x, (int16_t)(y + h - 1), w, WHITE);
+    if(n == 0U)
     {
-        char ssid[12];
-        (void)snprintf(ssid, sizeof(ssid), "%.10s", s_ssid);
-        speed_draw_wifi_icon_(96, 32, (s_frame / 6U) % 4U);
-        speed_text_((int16_t)(96 - (int16_t)strlen(ssid) * 3), 42, ssid);
-        poom_arduboy_draw_tiny_text(80, 54, "JOINING", WHITE);
         return;
     }
-
+    for(uint16_t i = 0U; i < n; i++)
     {
-        char net[12];
-        (void)snprintf(net, sizeof(net), "%.10s", s_ssid);
-        speed_text_(2, 12, net);
-    }
-
-    if(phase == SPEED_PH_PING)
-    {
-        if(s_run.sample_count > 0U)
+        if(v[i] > peak)
         {
-            (void)snprintf(num, sizeof(num), "%u", (unsigned)(s_run.live + 0.5f));
-        }
-        else
-        {
-            (void)snprintf(num, sizeof(num), "..");
+            peak = v[i];
         }
     }
-    else
+    const int16_t cols = (int16_t)lroundf((float)w * speed_clampf_(reveal, 0.0f, 1.0f));
+    for(int16_t c = 0; c < cols; c++)
     {
-        speed_fmt_mbps_(num, sizeof(num), s_run.live);
-    }
-    const int16_t w = (int16_t)(strlen(num) * 12U);
-    speed_big_text_((int16_t)(126 - w), 12, num);
-
-    if(phase == SPEED_PH_PING)
-    {
-        poom_arduboy_draw_tiny_text(103, 30, "MS", WHITE);
-        poom_arduboy_draw_tiny_text(67, 30, "LATENCY", WHITE);
-        speed_draw_graph_(65, 38, 63, 26, true);
-    }
-    else
-    {
-        poom_arduboy_draw_tiny_text(111, 30, "MBPS", WHITE);
-        speed_arrow_(67, 29, phase == SPEED_PH_DOWN);
-        poom_arduboy_draw_tiny_text(77, 30, (phase == SPEED_PH_DOWN) ? "DOWN" : "UP", WHITE);
-        speed_draw_graph_(65, 38, 63, 26, false);
+        const uint16_t idx = (uint16_t)(((uint32_t)c * n) / (uint32_t)w);
+        int16_t bh = (int16_t)lroundf((v[idx] / peak) * (float)(h - 1));
+        if(bh < 1)
+        {
+            bh = 1;
+        }
+        poom_arduboy_draw_pixel((int16_t)(x + c), (int16_t)(y + h - 1 - bh), WHITE);
+        for(int16_t row = (int16_t)(h - bh); row < (int16_t)(h - 1); row++)
+        {
+            if(((c + row) % 2) == 0)
+            {
+                poom_arduboy_draw_pixel((int16_t)(x + c), (int16_t)(y + row), WHITE);
+            }
+        }
     }
 }
 
-static uint8_t speed_rating_bars_(float down)
-{
-    if(down >= 20.0f)
-    {
-        return 5U;
-    }
-    if(down >= 10.0f)
-    {
-        return 4U;
-    }
-    if(down >= 5.0f)
-    {
-        return 3U;
-    }
-    if(down >= 2.0f)
-    {
-        return 2U;
-    }
-    return 1U;
-}
-
-static const char *speed_rating_word_(uint8_t bars)
-{
-    static const char *const words[] = {"SLOW", "SLOW", "OK", "GOOD", "FAST", "TURBO"};
-    return words[(bars <= 5U) ? bars : 5U];
-}
-
-static void speed_play_chime_(uint8_t bars)
-{
-    poom_buz_theme_event_t notes[4] = {
-        {1047U, 70U}, {1319U, 70U}, {1568U, 90U}, {2093U, 160U},
-    };
-    const size_t count = (bars >= 4U) ? 4U : 3U;
-    poom_buz_theme_stop();
-    (void)poom_buz_theme_play_events(notes, count, 15U);
-}
-
-static void speed_draw_result_(void)
-{
-    const int64_t ms = (speed_now_us_() - s_result_t0) / 1000LL;
-    const float p = speed_clampf_((float)ms / 900.0f, 0.0f, 1.0f);
-    const float ease = 1.0f - (1.0f - p) * (1.0f - p) * (1.0f - p);
-    const uint8_t bars = speed_rating_bars_(s_run.down_mbps);
-    char num[24];
-    char line[40];
-
-    poom_arduboy_clear();
-    speed_text_(2, 1, "POOM SPEED");
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 9, INVERT);
-
-    /* Download and upload count up from zero. */
-    speed_arrow_(1, 15, true);
-    speed_fmt_mbps_(num, sizeof(num), s_run.down_mbps * ease);
-    speed_big_text_(11, 12, num);
-    poom_arduboy_draw_tiny_text(62, 14, "MBPS", WHITE);
-    poom_arduboy_draw_tiny_text(62, 21, "DOWN", WHITE);
-
-    speed_arrow_(1, 33, false);
-    speed_fmt_mbps_(num, sizeof(num), (s_run.up_mbps < 0.0f) ? -1.0f : (s_run.up_mbps * ease));
-    speed_big_text_(11, 30, num);
-    poom_arduboy_draw_tiny_text(62, 32, "MBPS", WHITE);
-    poom_arduboy_draw_tiny_text(62, 39, "UP", WHITE);
-
-    /* Rating: bars rise one by one after the count, then the panel flashes. */
-    int64_t shown = (ms - 900LL) / 130LL;
-    if(shown < 0)
-    {
-        shown = 0;
-    }
-    if(shown > (int64_t)bars)
-    {
-        shown = (int64_t)bars;
-    }
-    for(uint8_t i = 0U; i < 5U; i++)
-    {
-        const int16_t bh = (int16_t)(5 + i * 5);
-        const int16_t bx = (int16_t)(88 + i * 8);
-        const int16_t by = (int16_t)(36 - bh);
-        if((int64_t)i < shown)
-        {
-            poom_arduboy_fill_rect(bx, by, 6, bh, WHITE);
-        }
-        else
-        {
-            poom_arduboy_draw_rect(bx, by, 6, bh, WHITE);
-        }
-    }
-    const int64_t bars_done_ms = 900LL + (int64_t)bars * 130LL;
-    if(ms >= bars_done_ms)
-    {
-        const char *word = speed_rating_word_(bars);
-        const int16_t ww = poom_arduboy_tiny_text_width(word);
-        poom_arduboy_draw_tiny_text((int16_t)(107 - ww / 2), 39, word, WHITE);
-        const int64_t since = ms - bars_done_ms;
-        if((since < 600LL) && (((since / 150LL) % 2LL) == 0LL))
-        {
-            poom_arduboy_fill_rect(85, 10, 43, 36, INVERT);
-        }
-        if(!s_chimed)
-        {
-            s_chimed = true;
-            speed_play_chime_(bars);
-        }
-    }
-
-    (void)snprintf(line, sizeof(line), "PING %uMS JIT %uMS",
-                   (unsigned)s_run.ping_ms, (unsigned)s_run.jitter_ms);
-    poom_arduboy_draw_tiny_text(1, 49, line, WHITE);
-    if(s_run.channel != 0U)
-    {
-        (void)snprintf(line, sizeof(line), "%s %dDBM",
-                       (s_run.channel > 14U) ? "5G" : "2.4G", (int)s_run.rssi);
-        const int16_t lw = poom_arduboy_tiny_text_width(line);
-        poom_arduboy_draw_tiny_text((int16_t)(127 - lw), 49, line, WHITE);
-    }
-
-    poom_arduboy_draw_fast_hline(0, 55, ARDUBOY_WIDTH, WHITE);
-    poom_arduboy_draw_tiny_text(10, 58, "A:AGAIN", WHITE);
-    poom_arduboy_draw_tiny_text(50, 58, "U/D:NET", WHITE);
-    poom_arduboy_draw_tiny_text(94, 58, "B:BACK", WHITE);
-}
+/* =========================================================================
+ * Screens
+ * ========================================================================= */
 
 static void speed_frame_(const char *title, const char *a, const char *b)
 {
@@ -1114,7 +1200,7 @@ static void speed_draw_pick_(void)
         .visible_rows = 4U,
     };
     poom_ui_list_draw(&list);
-    speed_frame_("SPEED TEST", "TEST", "BACK");
+    speed_frame_("SPEED TEST", "JOIN", "BACK");
 }
 
 static void speed_draw_empty_(void)
@@ -1125,6 +1211,357 @@ static void speed_draw_empty_(void)
     speed_text_(6, 36, "SETTINGS >");
     speed_text_(6, 46, "WIFI PROFILES");
     speed_frame_("SPEED TEST", NULL, "BACK");
+}
+
+static void speed_draw_join_(void)
+{
+    char ssid[22];
+
+    poom_arduboy_clear();
+    speed_draw_wifi_icon_(64, 28, (s_frame / 5U) % 4U, 5U);
+    (void)snprintf(ssid, sizeof(ssid), "%.20s", s_ssid);
+    speed_text_((int16_t)(64 - (int16_t)strlen(ssid) * 3), 32, ssid);
+    speed_tiny_center_(64, 43, s_joined ? "FINDING SERVER" : "CONNECTING");
+    for(unsigned i = 0U; i < 3U; i++)
+    {
+        const int16_t dy = (((s_frame / 3U) % 3U) == i) ? 0 : 1;
+        poom_arduboy_fill_rect((int16_t)(59 + (int16_t)i * 4), (int16_t)(50 + dy), 2, 2, WHITE);
+    }
+    speed_frame_("SPEED TEST", NULL, "BACK");
+}
+
+/* Shortens a provider name for the small screen: drops a trailing company
+ * form such as "Corporation Ltd" or "Pty Limited" and anything after a comma. */
+static void speed_short_isp_(char *out, size_t out_len, const char *in)
+{
+    static const char *const cuts[] = {
+        ",", " Corporation", " Corp", " Pty", " Ltd", " Limited", " Inc", " LLC",
+        " L.L.C", " GmbH", " S.A", " B.V", " Co.", " Company",
+    };
+    (void)snprintf(out, out_len, "%s", (in != NULL) ? in : "");
+    for(size_t i = 0U; i < (sizeof(cuts) / sizeof(cuts[0])); i++)
+    {
+        char *hit = strstr(out, cuts[i]);
+        if((hit != NULL) && (hit != out))
+        {
+            *hit = '\0';
+        }
+    }
+}
+
+/* Bottom bar of the GO screen: provider on the left, server on the right. */
+static void speed_draw_info_bar_(int16_t y)
+{
+    char name[48];
+    char isp[20];
+    char ssid[20];
+    char code[8];
+    char city[12];
+    char where[24];
+
+    speed_short_isp_(name, sizeof(name), s_info.isp);
+    speed_tiny_copy_(isp, sizeof(isp), (name[0] != '\0') ? name : "UNKNOWN ISP", 13U);
+    speed_tiny_copy_(ssid, sizeof(ssid), s_ssid, 13U);
+    speed_tiny_copy_(city, sizeof(city), (s_info.city[0] != '\0') ? s_info.city : "AUTO", 8U);
+    speed_tiny_copy_(code, sizeof(code), s_info.iata, 4U);
+    (void)snprintf(where, sizeof(where), "%.8s%s%.4s", city, (code[0] != '\0') ? " " : "", code);
+
+    poom_arduboy_draw_fast_hline(0, (int16_t)(y - 2), ARDUBOY_WIDTH, WHITE);
+    poom_arduboy_draw_fast_vline(63, (int16_t)(y - 1), (int16_t)(ARDUBOY_HEIGHT - y + 1), WHITE);
+    /* left: provider */
+    poom_arduboy_draw_circle(3, (int16_t)(y + 1), 1, WHITE);
+    poom_arduboy_draw_fast_hline(1, (int16_t)(y + 4), 5, WHITE);
+    speed_tiny_(8, y, isp);
+    speed_tiny_(8, (int16_t)(y + 7), ssid);
+    /* right: server */
+    poom_arduboy_draw_circle(68, (int16_t)(y + 2), 2, WHITE);
+    poom_arduboy_draw_fast_hline(66, (int16_t)(y + 2), 5, WHITE);
+    speed_tiny_(73, y, "CLOUDFLARE");
+    speed_tiny_(73, (int16_t)(y + 7), where);
+}
+
+static void speed_draw_ready_(void)
+{
+    const float t = (float)s_frame * ((float)SPEED_TEST_FRAME_MS / 1000.0f);
+    const int16_t cx = 64;
+    const int16_t cy = 23;
+    int16_t x;
+    int16_t y;
+
+    poom_arduboy_clear();
+    /* Halo that grows out of the GO button and thins out as it goes. */
+    const float pulse = fmodf(t * 0.8f, 1.0f);
+    const float hr = 19.0f + pulse * 7.0f;
+    const int every = 1 + (int)(pulse * 4.0f);
+    int k = 0;
+    for(int deg = 0; deg < 360; deg += 6)
+    {
+        if((k++ % every) != 0)
+        {
+            continue;
+        }
+        speed_polar_(cx, cy, hr, (float)deg * SPEED_TEST_PI / 180.0f, &x, &y);
+        if((y > 0) && (y < 45))
+        {
+            poom_arduboy_draw_pixel(x, y, WHITE);
+        }
+    }
+    poom_arduboy_draw_circle(cx, cy, 17, WHITE);
+    poom_arduboy_draw_circle(cx, cy, 16, WHITE);
+    poom_arduboy_draw_circle(cx, cy, 14, WHITE);
+    speed_big_text_((int16_t)(cx - 11), (int16_t)(cy - 7), "GO");
+    speed_tiny_(1, 1, "A:GO");
+    speed_tiny_right_(127, 1, "B:BACK");
+    speed_draw_info_bar_(49);
+}
+
+/* Top stat row: PING ms | DOWN Mbps | UP Mbps. The running column's label
+ * blinks inverted; finished ones show their number. */
+static void speed_draw_stat_row_(uint8_t phase)
+{
+    static const int16_t col_x[3] = {0, 43, 86};
+    char num[24];
+
+    for(uint8_t i = 0U; i < 3U; i++)
+    {
+        const int16_t x = col_x[i];
+        const uint8_t step = (uint8_t)(SPEED_PH_PING + i);
+        const bool running = (phase == step);
+        bool have = false;
+
+        if(i == 0U)
+        {
+            speed_ping_icon_((int16_t)(x + 1), 0);
+            speed_tiny_((int16_t)(x + 9), 0, "PING");
+            speed_tiny_right_((int16_t)(x + 40), 0, "MS");
+            have = s_run.have_ping;
+            (void)snprintf(num, sizeof(num), "%u", (unsigned)s_run.ping_ms);
+        }
+        else
+        {
+            speed_arrow_((int16_t)(x + 2), 0, i == 1U);
+            speed_tiny_((int16_t)(x + 9), 0, (i == 1U) ? "DOWN" : "UP");
+            speed_tiny_right_((int16_t)(x + 41), 0, "MBPS");
+            have = (i == 1U) ? s_run.have_down : s_run.have_up;
+            speed_fmt_mbps_(num, sizeof(num), (i == 1U) ? s_run.down_mbps : s_run.up_mbps);
+        }
+        if(running && ((s_frame / 5U) % 2U == 0U))
+        {
+            poom_arduboy_fill_rect(x, 0, 42, 6, INVERT);
+        }
+
+        if(have)
+        {
+            speed_text_((int16_t)(x + 2), 6, num);
+        }
+        else if(running)
+        {
+            const unsigned d = (s_frame / 3U) % 3U;
+            for(unsigned j = 0U; j < 3U; j++)
+            {
+                poom_arduboy_fill_rect((int16_t)(x + 3 + (int16_t)j * 5), (j == d) ? 8 : 9, 3, 1, WHITE);
+            }
+        }
+        else
+        {
+            speed_tiny_((int16_t)(x + 3), 8, "--");
+        }
+    }
+    poom_arduboy_draw_fast_vline(42, 0, 13, WHITE);
+    poom_arduboy_draw_fast_vline(85, 0, 13, WHITE);
+}
+
+static void speed_draw_run_(void)
+{
+    const uint8_t phase = s_run.phase;
+    const float t = (float)s_frame * ((float)SPEED_TEST_FRAME_MS / 1000.0f);
+    const int16_t cx = 64;
+    const int16_t cy = 40;
+    float target = 0.0f;
+    char num[24];
+
+    poom_arduboy_clear();
+    speed_draw_stat_row_(phase);
+
+    if((phase == SPEED_PH_DOWN) || (phase == SPEED_PH_UP))
+    {
+        target = speed_dial_frac_(s_run.live);
+        target += 0.006f * sinf(t * 23.0f); /* a little needle shiver */
+    }
+    else if(phase == SPEED_PH_PING)
+    {
+        target = 0.03f + 0.03f * (0.5f + 0.5f * sinf(t * 5.0f));
+    }
+    s_needle += (target - s_needle) * 0.22f;
+    speed_draw_dial_(cx, cy, 20, s_needle);
+
+    if(s_cancel)
+    {
+        speed_tiny_center_(cx, 52, "STOPPING");
+        return;
+    }
+    if((phase == SPEED_PH_PING) && (s_run.sample_count > 0U))
+    {
+        (void)snprintf(num, sizeof(num), "%u", (unsigned)(s_run.live + 0.5f));
+    }
+    else if((phase == SPEED_PH_DOWN) || (phase == SPEED_PH_UP))
+    {
+        speed_fmt_mbps_(num, sizeof(num), s_run.live);
+    }
+    else
+    {
+        (void)snprintf(num, sizeof(num), "--");
+    }
+    /* Live number under the hub. */
+    const int16_t w = (int16_t)(strlen(num) * 12U);
+    speed_big_text_((int16_t)(cx - w / 2), 46, num);
+
+    if(phase == SPEED_PH_PING)
+    {
+        speed_ping_icon_(14, 58);
+        speed_tiny_(108, 58, "MS");
+    }
+    else
+    {
+        speed_arrow_(15, 58, phase != SPEED_PH_UP);
+        speed_tiny_(108, 58, "MBPS");
+    }
+}
+
+static void speed_play_chime_(void)
+{
+    const poom_buz_theme_event_t notes[4] = {
+        {1047U, 70U}, {1319U, 70U}, {1568U, 90U}, {2093U, 160U},
+    };
+    poom_buz_theme_stop();
+    (void)poom_buz_theme_play_events(notes, 4U, 15U);
+}
+
+static void speed_fmt_ms_(char *out, size_t out_len, uint32_t ms)
+{
+    if(ms == 0U)
+    {
+        (void)snprintf(out, out_len, "--");
+    }
+    else
+    {
+        (void)snprintf(out, out_len, "%u", (unsigned)ms);
+    }
+}
+
+static void speed_draw_result_main_(float ease, float reveal)
+{
+    char num[24];
+
+    /* Two columns: DOWNLOAD | UPLOAD, each label, big number, area graph. */
+    speed_arrow_(1, 0, true);
+    speed_tiny_(8, 0, "DOWNLOAD");
+    speed_tiny_right_(62, 0, "MBPS");
+    speed_arrow_(66, 0, false);
+    speed_tiny_(73, 0, "UPLOAD");
+    speed_tiny_right_(127, 0, "MBPS");
+
+    speed_fmt_mbps_(num, sizeof(num), s_run.down_mbps * ease);
+    speed_big_text_(2, 8, num);
+    speed_fmt_mbps_(num, sizeof(num), (s_run.up_mbps < 0.0f) ? -1.0f : (s_run.up_mbps * ease));
+    speed_big_text_(67, 8, num);
+
+    speed_draw_area_(1, 26, 61, 14, s_run.down_samples, s_run.down_count, reveal);
+    speed_draw_area_(66, 26, 61, 14, s_run.up_samples, s_run.up_count, reveal);
+    poom_arduboy_draw_fast_vline(64, 0, 40, WHITE);
+
+    /* Latency row: PING idle, then under download and under upload; jitter. */
+    speed_ping_icon_(1, 43);
+    speed_tiny_(9, 43, "PING MS");
+    speed_tiny_right_(127, 43, "JITTER MS");
+    (void)snprintf(num, sizeof(num), "%u", (unsigned)s_run.ping_ms);
+    speed_text_(2, 50, num);
+    speed_arrow_(28, 51, true);
+    speed_fmt_ms_(num, sizeof(num), s_run.lat_down_ms);
+    speed_tiny_(35, 51, num);
+    speed_arrow_(54, 51, false);
+    speed_fmt_ms_(num, sizeof(num), s_run.lat_up_ms);
+    speed_tiny_(61, 51, num);
+    (void)snprintf(num, sizeof(num), "%u", (unsigned)s_run.jitter_ms);
+    speed_text_((int16_t)(127 - (int16_t)strlen(num) * 6), 50, num);
+
+    poom_arduboy_draw_fast_hline(0, 58, ARDUBOY_WIDTH, WHITE);
+    speed_tiny_(0, 59, "A:AGAIN");
+    speed_tiny_center_(64, 59, "R:DETAILS");
+    speed_tiny_right_(127, 59, "B:BACK");
+}
+
+static void speed_draw_result_details_(void)
+{
+    char a[28];
+    char b[8];
+    char line[40];
+
+    speed_text_(2, 1, "DETAILS");
+    speed_tiny_right_(126, 2, "POOM SPEED");
+    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 9, INVERT);
+
+    speed_tiny_(2, 12, "ISP");
+    {
+        char name[48];
+        speed_short_isp_(name, sizeof(name), s_info.isp);
+        speed_tiny_copy_(a, sizeof(a), (name[0] != '\0') ? name : "UNKNOWN", 23U);
+    }
+    speed_tiny_(34, 12, a);
+
+    speed_tiny_(2, 20, "SERVER");
+    speed_tiny_copy_(a, sizeof(a), (s_info.city[0] != '\0') ? s_info.city : "CLOUDFLARE", 16U);
+    speed_tiny_copy_(b, sizeof(b), s_info.iata, 4U);
+    (void)snprintf(line, sizeof(line), "%.16s%s%.4s", a, (b[0] != '\0') ? " " : "", b);
+    speed_tiny_(34, 20, line);
+
+    speed_tiny_(2, 28, "WI-FI");
+    speed_tiny_copy_(a, sizeof(a), s_ssid, 23U);
+    speed_tiny_(34, 28, a);
+
+    speed_tiny_(2, 36, "SIGNAL");
+    if(s_info.channel != 0U)
+    {
+        (void)snprintf(line, sizeof(line), "%s CH%u %dDBM",
+                       (s_info.channel > 14U) ? "5GHZ" : "2.4GHZ",
+                       (unsigned)s_info.channel, (int)s_info.rssi);
+    }
+    else
+    {
+        (void)snprintf(line, sizeof(line), "--");
+    }
+    speed_tiny_(34, 36, line);
+
+    speed_tiny_(2, 44, "TEST");
+    speed_tiny_(34, 44, "1 HTTPS STREAM");
+
+    poom_arduboy_draw_fast_hline(0, 58, ARDUBOY_WIDTH, WHITE);
+    speed_tiny_(0, 59, "A:AGAIN");
+    speed_tiny_center_(64, 59, "L:RESULTS");
+    speed_tiny_right_(127, 59, "B:BACK");
+}
+
+static void speed_draw_result_(void)
+{
+    const int64_t ms = (speed_now_us_() - s_result_t0) / 1000LL;
+    const float p = speed_clampf_((float)ms / 900.0f, 0.0f, 1.0f);
+    const float ease = 1.0f - (1.0f - p) * (1.0f - p) * (1.0f - p);
+    const float reveal = speed_clampf_((float)ms / 1200.0f, 0.0f, 1.0f);
+
+    poom_arduboy_clear();
+    if(s_result_page == 0U)
+    {
+        speed_draw_result_main_(ease, reveal);
+    }
+    else
+    {
+        speed_draw_result_details_();
+    }
+    if(!s_chimed && (ms >= 900LL))
+    {
+        s_chimed = true;
+        speed_play_chime_();
+    }
 }
 
 static void speed_draw_error_(void)
@@ -1237,7 +1674,7 @@ static void speed_handle_button_(uint8_t button)
             }
             else if(button == BTN_A)
             {
-                speed_start_run_();
+                speed_start_job_(SPEED_JOB_JOIN);
             }
             else if(button == BTN_UP)
             {
@@ -1254,25 +1691,47 @@ static void speed_handle_button_(uint8_t button)
                 s_exit_requested = true;
             }
             break;
+        case SPEED_UI_JOIN:
         case SPEED_UI_RUN:
             if(button == BTN_B)
             {
                 s_cancel = true; /* worker notices at its next read or write */
             }
             break;
-        case SPEED_UI_RESULT:
-        case SPEED_UI_ERROR:
+        case SPEED_UI_READY:
             if(button == BTN_A)
             {
-                speed_start_run_();
+                speed_start_job_(SPEED_JOB_TEST);
             }
             else if(button == BTN_B)
             {
-                s_exit_requested = true;
+                s_ui = SPEED_UI_PICK;
             }
-            else if((s_ui == SPEED_UI_RESULT) && ((button == BTN_UP) || (button == BTN_DOWN)))
+            break;
+        case SPEED_UI_RESULT:
+            if(button == BTN_A)
             {
-                s_ui = SPEED_UI_PICK; /* pick another saved network */
+                speed_start_job_(SPEED_JOB_TEST);
+            }
+            else if(button == BTN_B)
+            {
+                s_ui = SPEED_UI_READY;
+            }
+            else if((button == BTN_RIGHT) || (button == BTN_LEFT) ||
+                    (button == BTN_UP) || (button == BTN_DOWN))
+            {
+                s_result_page = (uint8_t)(s_result_page ^ 1U);
+            }
+            break;
+        case SPEED_UI_ERROR:
+            if(button == BTN_A)
+            {
+                s_joined = false;
+                speed_start_job_(SPEED_JOB_JOIN);
+            }
+            else if(button == BTN_B)
+            {
+                s_ui = SPEED_UI_PICK;
             }
             break;
         default:
@@ -1280,12 +1739,37 @@ static void speed_handle_button_(uint8_t button)
     }
 }
 
+static void speed_after_job_(void)
+{
+    const speed_test_err_t err = (speed_test_err_t)s_run.error;
+
+    if(err == SPEED_ERR_CANCEL)
+    {
+        s_ui = (s_ui == SPEED_UI_RUN) ? SPEED_UI_READY : SPEED_UI_PICK;
+    }
+    else if(err != SPEED_ERR_NONE)
+    {
+        s_ui = SPEED_UI_ERROR;
+    }
+    else if(s_ui == SPEED_UI_JOIN)
+    {
+        s_ui = SPEED_UI_READY;
+    }
+    else
+    {
+        s_ui = SPEED_UI_RESULT;
+        s_result_t0 = speed_now_us_();
+    }
+    s_cancel = false;
+}
+
 static void speed_cleanup_(void)
 {
     s_cancel = true;
-    /* The worker stops within one HTTP timeout; wait so it never touches
+    s_probe_run = false;
+    /* Workers stop within one HTTP timeout; wait so they never touch
      * Wi-Fi or freed buffers after the app has gone. */
-    for(unsigned i = 0U; s_worker_running && (i < 200U); i++)
+    for(unsigned i = 0U; (s_worker_running || s_probe_alive) && (i < 200U); i++)
     {
         vTaskDelay(pdMS_TO_TICKS(100U));
     }
@@ -1294,7 +1778,7 @@ static void speed_cleanup_(void)
         (void)poom_sbus_unsubscribe_cb("input/button", speed_button_cb_, s_sbus_user);
         s_buttons_subscribed = false;
     }
-    if(!s_worker_running)
+    if(!s_worker_running && !s_probe_alive)
     {
         (void)poom_wifi_ctrl_deinit(); /* also drops our event callback */
     }
@@ -1324,23 +1808,9 @@ static void speed_ui_task_(void *arg)
             break;
         }
 
-        if((s_ui == SPEED_UI_RUN) && s_run.finished && !s_worker_running)
+        if(((s_ui == SPEED_UI_RUN) || (s_ui == SPEED_UI_JOIN)) && s_run.finished && !s_worker_running)
         {
-            const speed_test_err_t err = (speed_test_err_t)s_run.error;
-            if(err == SPEED_ERR_NONE)
-            {
-                s_ui = SPEED_UI_RESULT;
-                s_result_t0 = speed_now_us_();
-            }
-            else if(err == SPEED_ERR_CANCEL)
-            {
-                s_ui = SPEED_UI_PICK;
-            }
-            else
-            {
-                s_ui = SPEED_UI_ERROR;
-            }
-            s_cancel = false;
+            speed_after_job_();
         }
 
         switch(s_ui)
@@ -1350,6 +1820,12 @@ static void speed_ui_task_(void *arg)
                 break;
             case SPEED_UI_EMPTY:
                 speed_draw_empty_();
+                break;
+            case SPEED_UI_JOIN:
+                speed_draw_join_();
+                break;
+            case SPEED_UI_READY:
+                speed_draw_ready_();
                 break;
             case SPEED_UI_RUN:
                 speed_draw_run_();
