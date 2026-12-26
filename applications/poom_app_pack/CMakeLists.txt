@@ -48,6 +48,7 @@ set(POOM_APP_PACK_REQUIRES
     esp_app_format
     esp_event
     esp_http_client
+    esp-tls
     esp_http_server
     esp_netif
     esp_system
