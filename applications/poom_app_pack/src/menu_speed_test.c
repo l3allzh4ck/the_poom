@@ -2,7 +2,7 @@
 // Copyright (c) 2026 THE POOM
 
 /*
- * SPEED TEST v1.2.1: joins a saved Wi-Fi profile and measures what the
+ * SPEED TEST v1.3.0: joins a saved Wi-Fi profile and measures what the
  * network gives the POOM itself, laid out like the classic web speed tests:
  *
  *   pick network -> connect + look up ISP and server -> GO screen
@@ -14,8 +14,11 @@
  * Everything runs against speed.cloudflare.com over HTTPS: /meta for the ISP
  * and server, __down for ping and download, __up for upload. While data
  * flows a second connection keeps pinging, which gives "loaded latency"
- * (how much ping grows when the link is busy). A single ESP32-C5 TLS stream
- * tops out well below a laptop, so the results say POOM speed.
+ * (how much ping grows when the link is busy). One TCP connection over a
+ * long path is held back by its window, so download and upload each add
+ * connections one at a time (up to 8, fewer if the build has few sockets)
+ * until the total stops climbing. The ESP32-C5 still tops out below a laptop
+ * over the air, so the results say POOM speed.
  *
  * HTTPS certificate checks need the right date, and the POOM has no
  * battery-backed clock, so after joining the clock is set over NTP, or from
@@ -56,7 +59,9 @@
 #include "esp_tls_errors.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 #include "Arduboy2.h"
 #include "mbedtls/x509.h"
 #include "poom_buz_theme.h"
@@ -126,11 +131,27 @@ static void speed_log_heap_(const char *where)
 #define SPEED_TEST_PINGS         (8U)
 #define SPEED_TEST_PROBES_MAX    (32U)
 #define SPEED_TEST_PROBE_GAP_MS  (300U)
-#define SPEED_TEST_DOWN_US       (10000000LL)
-#define SPEED_TEST_UP_US         (8000000LL)
+#define SPEED_TEST_DOWN_US       (12000000LL)
+#define SPEED_TEST_UP_US         (12000000LL)
 #define SPEED_TEST_SAMPLE_US     (200000LL)
 #define SPEED_TEST_RAMP_US       (1000000LL)
-#define SPEED_TEST_SAMPLES_MAX   (60U)
+#define SPEED_TEST_SAMPLES_MAX   (64U)
+#define SPEED_TEST_SNAPS_MAX     (80U)
+#define SPEED_TEST_POLL_MS       (50U)
+#define SPEED_TEST_STREAMS_CAP   (8U)
+#define SPEED_TEST_STREAM_STACK  (7168U)
+#define SPEED_TEST_STREAM_PRIO   (5U)
+#define SPEED_TEST_INTERNAL_KEEP (40960U)  /* internal RAM left free for others */
+#define SPEED_TEST_RAMP_STEP_US  (1000000LL)
+#define SPEED_TEST_RAMP_GAIN     (1.05f)
+#define SPEED_TEST_FINAL_US      (4000000LL)
+#define SPEED_TEST_FINAL_MIN_US  (2000000LL)
+#ifdef CONFIG_LWIP_MAX_SOCKETS
+#define SPEED_TEST_SOCKETS       (CONFIG_LWIP_MAX_SOCKETS)
+#else
+#define SPEED_TEST_SOCKETS       (10)
+#endif
+#define SPEED_TEST_SOCKETS_KEEP  (4U)      /* latency probe + 3 for the firmware */
 
 #define SPEED_TEST_PI            (3.14159265f)
 /* Dial sweep: a half dial from 9 o'clock round to 3 o'clock, so the live
@@ -243,6 +264,9 @@ typedef struct
     uint32_t jitter_ms;
     uint32_t lat_down_ms;             /* latency while downloading, 0 = none */
     uint32_t lat_up_ms;               /* latency while uploading, 0 = none */
+    volatile uint8_t streams_live;    /* connections open right now */
+    uint8_t down_streams;             /* connections the download used */
+    uint8_t up_streams;               /* connections the upload used */
 } speed_test_run_t;
 
 typedef struct
@@ -601,7 +625,7 @@ static esp_http_client_handle_t speed_http_new_(const char *url, esp_http_client
         .timeout_ms = timeout_ms,
         .buffer_size = 2048,
         .buffer_size_tx = 1024,
-        .user_agent = "POOM-SpeedTest/1.2.1",
+        .user_agent = "POOM-SpeedTest/1.3.0",
     };
     if(s_use_own_roots)
     {
@@ -724,7 +748,7 @@ static bool speed_clock_from_http_(void)
         .disable_auto_redirect = true,
         .event_handler = speed_date_header_evt_,
         .user_data = &server_time,
-        .user_agent = "POOM-SpeedTest/1.2.1",
+        .user_agent = "POOM-SpeedTest/1.3.0",
     };
     esp_http_client_handle_t h = esp_http_client_init(&config);
     if(h == NULL)
@@ -774,7 +798,7 @@ static void speed_check_plain_http_(void)
         .disable_auto_redirect = true,
         .event_handler = speed_date_header_evt_,
         .user_data = &ignored,
-        .user_agent = "POOM-SpeedTest/1.2.1",
+        .user_agent = "POOM-SpeedTest/1.3.0",
     };
     esp_http_client_handle_t h = esp_http_client_init(&config);
     if(h == NULL)
@@ -996,6 +1020,302 @@ static uint32_t speed_probe_stop_(void)
 }
 
 /* =========================================================================
+ * Parallel connections
+ *
+ * One TCP connection over an 80-90 ms path is held back by its window, so
+ * the test opens connections one at a time, about a second apart, while the
+ * total keeps climbing, and stops adding once it levels off. Each connection
+ * runs in its own task with its own HTTPS client and only ever writes its own
+ * byte counter; the measuring task adds them up.
+ * ========================================================================= */
+
+typedef struct
+{
+    TaskHandle_t task;
+    volatile uint32_t bytes;
+    volatile bool run;
+    volatile bool alive;
+    volatile bool ok;      /* the server answered and data moved */
+    bool up;
+    bool ext;              /* stack in PSRAM: deleted by the owner, not itself */
+    char *rx;              /* download buffer, freed by the task */
+} speed_stream_t;
+
+static speed_stream_t s_streams[SPEED_TEST_STREAMS_CAP];
+static const char s_up_payload[SPEED_TEST_CHUNK] = {[0 ... (SPEED_TEST_CHUNK - 1)] = 0x5A};
+
+static int64_t s_snap_t[SPEED_TEST_SNAPS_MAX];
+static int64_t s_snap_b[SPEED_TEST_SNAPS_MAX];
+static uint16_t s_snap_n = 0U;
+
+/* Connections this build can spare: one goes to the latency probe and a few
+ * stay free for the rest of the firmware. */
+static unsigned speed_streams_max_(void)
+{
+    unsigned n = SPEED_TEST_STREAMS_CAP;
+    const unsigned spare = (unsigned)SPEED_TEST_SOCKETS - SPEED_TEST_SOCKETS_KEEP;
+    if(((unsigned)SPEED_TEST_SOCKETS <= SPEED_TEST_SOCKETS_KEEP) || (spare < 1U))
+    {
+        return 1U;
+    }
+    if(spare < n)
+    {
+        n = spare;
+    }
+    return n;
+}
+
+static unsigned speed_streams_alive_(void)
+{
+    unsigned n = 0U;
+    for(unsigned i = 0U; i < SPEED_TEST_STREAMS_CAP; i++)
+    {
+        if(s_streams[i].alive)
+        {
+            n++;
+        }
+    }
+    return n;
+}
+
+static int64_t speed_streams_bytes_(void)
+{
+    int64_t total = 0;
+    for(unsigned i = 0U; i < SPEED_TEST_STREAMS_CAP; i++)
+    {
+        total += (int64_t)s_streams[i].bytes;
+    }
+    return total;
+}
+
+/* Frees the PSRAM stacks of connections that have finished. */
+static void speed_streams_reap_(void)
+{
+    for(unsigned i = 0U; i < SPEED_TEST_STREAMS_CAP; i++)
+    {
+        speed_stream_t *st = &s_streams[i];
+        if((st->task == NULL) || st->alive)
+        {
+            continue;
+        }
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM
+        if(st->ext)
+        {
+            if(eTaskGetState(st->task) != eSuspended)
+            {
+                continue; /* not parked yet, try again later */
+            }
+            vTaskDeleteWithCaps(st->task);
+        }
+#endif
+        st->task = NULL;
+    }
+}
+
+static bool speed_streams_parked_(void)
+{
+    for(unsigned i = 0U; i < SPEED_TEST_STREAMS_CAP; i++)
+    {
+        if(s_streams[i].task != NULL)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void speed_stream_task_(void *arg)
+{
+    speed_stream_t *st = (speed_stream_t *)arg;
+    esp_http_client_handle_t h = NULL;
+
+    if(st->up)
+    {
+        h = speed_http_new_(SPEED_TEST_URL_UP, HTTP_METHOD_POST, SPEED_TEST_HTTP_TIMEOUT);
+    }
+    else
+    {
+        h = speed_http_new_(SPEED_TEST_URL_DOWN, HTTP_METHOD_GET, SPEED_TEST_HTTP_TIMEOUT);
+    }
+
+    /* Each pass is one request; a finished body starts another. */
+    while((h != NULL) && st->run && !s_cancel)
+    {
+        bool again = false;
+        if(st->up)
+        {
+            int64_t sent = 0;
+            (void)esp_http_client_set_header(h, "Content-Type", "application/octet-stream");
+            if(esp_http_client_open(h, SPEED_TEST_UP_TOTAL) != ESP_OK)
+            {
+                break;
+            }
+            while(st->run && !s_cancel && (sent < (int64_t)SPEED_TEST_UP_TOTAL))
+            {
+                int len = SPEED_TEST_CHUNK;
+                const int64_t left = (int64_t)SPEED_TEST_UP_TOTAL - sent;
+                if(left < (int64_t)len)
+                {
+                    len = (int)left;
+                }
+                const int n = esp_http_client_write(h, s_up_payload, len);
+                if(n <= 0)
+                {
+                    break;
+                }
+                sent += n;
+                st->bytes = st->bytes + (uint32_t)n;
+                st->ok = true;
+            }
+            if(sent >= (int64_t)SPEED_TEST_UP_TOTAL)
+            {
+                (void)esp_http_client_fetch_headers(h);
+                again = true;
+            }
+        }
+        else
+        {
+            if(esp_http_client_open(h, 0) != ESP_OK)
+            {
+                break;
+            }
+            if((esp_http_client_fetch_headers(h) < 0) || (esp_http_client_get_status_code(h) != 200))
+            {
+                break;
+            }
+            while(st->run && !s_cancel)
+            {
+                const int n = esp_http_client_read(h, st->rx, SPEED_TEST_CHUNK);
+                if(n <= 0)
+                {
+                    again = (n == 0) && esp_http_client_is_complete_data_received(h);
+                    break;
+                }
+                st->bytes = st->bytes + (uint32_t)n;
+                st->ok = true;
+            }
+        }
+        (void)esp_http_client_close(h);
+        if(!again)
+        {
+            break;
+        }
+    }
+
+    speed_http_free_(h);
+    free(st->rx);
+    st->rx = NULL;
+    st->alive = false;
+    if(st->ext)
+    {
+        for(;;)
+        {
+            vTaskSuspend(NULL); /* the owner frees this task's PSRAM stack */
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static bool speed_stream_start_(speed_stream_t *st, bool up)
+{
+    BaseType_t created = pdFAIL;
+
+    if((st->task != NULL) || st->alive)
+    {
+        return false;
+    }
+    (void)memset(st, 0, sizeof(*st));
+    st->up = up;
+    if(!up)
+    {
+        st->rx = malloc(SPEED_TEST_CHUNK);
+        if(st->rx == NULL)
+        {
+            return false;
+        }
+    }
+    st->run = true;
+    st->alive = true;
+
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && CONFIG_SPIRAM
+    st->ext = true;
+    created = xTaskCreateWithCaps(speed_stream_task_, "speed_test_tcp", SPEED_TEST_STREAM_STACK, st,
+                                  SPEED_TEST_STREAM_PRIO, &st->task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(created != pdPASS)
+    {
+        st->ext = false;
+        st->task = NULL;
+    }
+#endif
+    /* Internal RAM only while plenty is left for Wi-Fi and the rest. */
+    if((created != pdPASS) &&
+       (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >
+        (size_t)(SPEED_TEST_STREAM_STACK + SPEED_TEST_INTERNAL_KEEP)))
+    {
+        created = xTaskCreate(speed_stream_task_, "speed_test_tcp", SPEED_TEST_STREAM_STACK, st,
+                              SPEED_TEST_STREAM_PRIO, &st->task);
+        if(created != pdPASS)
+        {
+            st->task = NULL;
+        }
+    }
+    if(created != pdPASS)
+    {
+        st->run = false;
+        st->alive = false;
+        free(st->rx);
+        st->rx = NULL;
+        return false;
+    }
+    return true;
+}
+
+/* Asks every connection to stop and waits for them (data is flowing, so a
+ * read or write returns quickly; a stuck one gives up at the HTTP timeout). */
+static void speed_streams_stop_(void)
+{
+    for(unsigned i = 0U; i < SPEED_TEST_STREAMS_CAP; i++)
+    {
+        s_streams[i].run = false;
+    }
+    for(unsigned i = 0U; (speed_streams_alive_() > 0U) && (i < 240U); i++)
+    {
+        vTaskDelay(pdMS_TO_TICKS(50U));
+    }
+    for(unsigned i = 0U; !speed_streams_parked_() && (i < 20U); i++)
+    {
+        speed_streams_reap_();
+        if(!speed_streams_parked_())
+        {
+            vTaskDelay(pdMS_TO_TICKS(10U));
+        }
+    }
+}
+
+static void speed_snap_(int64_t t, int64_t b)
+{
+    if(s_snap_n < SPEED_TEST_SNAPS_MAX)
+    {
+        s_snap_t[s_snap_n] = t;
+        s_snap_b[s_snap_n] = b;
+        s_snap_n = (uint16_t)(s_snap_n + 1U);
+    }
+}
+
+/* Average from the first snapshot at or after t_from to the end. */
+static float speed_snap_rate_(int64_t t_from, int64_t t_end, int64_t b_end)
+{
+    for(uint16_t i = 0U; i < s_snap_n; i++)
+    {
+        if(s_snap_t[i] >= t_from)
+        {
+            return speed_mbps_(b_end - s_snap_b[i], t_end - s_snap_t[i]);
+        }
+    }
+    return 0.0f;
+}
+
+/* =========================================================================
  * Measurements
  * ========================================================================= */
 
@@ -1078,8 +1398,7 @@ end:
 }
 
 /* Shared sampler for both directions. Updates the live value and graph every
- * SPEED_TEST_SAMPLE_US and remembers the byte count once the ramp-up second
- * has passed, so TCP slow start does not drag the final figure down. */
+ * SPEED_TEST_SAMPLE_US (the ramp-up mark is no longer used for the result). */
 typedef struct
 {
     int64_t t_start;
@@ -1118,16 +1437,6 @@ static void speed_meter_add_(speed_meter_t *m, int64_t n)
     }
 }
 
-static float speed_meter_result_(const speed_meter_t *m)
-{
-    const int64_t now = speed_now_us_();
-    if(m->marked && ((now - m->t_mark) >= SPEED_TEST_RAMP_US))
-    {
-        return speed_mbps_(m->bytes - m->bytes_mark, now - m->t_mark);
-    }
-    return speed_mbps_(m->bytes, now - m->t_start);
-}
-
 static void speed_keep_samples_(float *dst, uint16_t *count)
 {
     uint16_t n = s_run.sample_count;
@@ -1139,107 +1448,178 @@ static void speed_keep_samples_(float *dst, uint16_t *count)
     *count = n;
 }
 
-static bool speed_measure_down_(char *buf)
+/* One direction: starts with a single connection, adds one about every
+ * second while the total keeps climbing (two flat seconds end the ramp), and
+ * reports the average over the steady part at the end. */
+static bool speed_measure_dir_(bool up)
 {
     speed_meter_t m;
     bool ok = false;
+    const unsigned max = speed_streams_max_();
+    const int64_t dur = up ? SPEED_TEST_UP_US : SPEED_TEST_DOWN_US;
+    unsigned open = 0U;
+    unsigned misses = 0U;
+    bool ramping = (max > 1U);
+    float best = 0.0f;
+    int64_t t_prev = 0;
+    int64_t b_prev = 0;
+    int64_t t_last_add = 0;
+    int64_t t_snap = 0;
+    int64_t total = 0;
+    int64_t now = 0;
 
-    s_run.phase = SPEED_PH_DOWN;
+    s_run.phase = up ? SPEED_PH_UP : SPEED_PH_DOWN;
+    s_run.streams_live = 0U;
     speed_reset_samples_();
+    speed_streams_reap_();
+    if((speed_streams_alive_() > 0U) || !speed_streams_parked_())
+    {
+        return false; /* an earlier connection is still winding down */
+    }
+    for(unsigned i = 0U; i < SPEED_TEST_STREAMS_CAP; i++)
+    {
+        s_streams[i].bytes = 0U; /* the totals below start from zero */
+    }
 
-    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_DOWN, HTTP_METHOD_GET, SPEED_TEST_HTTP_TIMEOUT);
-    if(h == NULL)
+    if(!speed_stream_start_(&s_streams[0], up))
     {
         return false;
     }
-    if(esp_http_client_open(h, 0) != ESP_OK)
+    open = 1U;
+    s_run.streams_live = 1U;
+
+    /* Wait out the first handshake so it isn't counted as slow speed. */
+    now = speed_now_us_();
     {
-        goto end;
+        const int64_t t_wait = now;
+        while(!s_cancel && s_streams[0].alive && !s_streams[0].ok &&
+              ((now - t_wait) < ((int64_t)SPEED_TEST_HTTP_TIMEOUT * 1000LL)))
+        {
+            vTaskDelay(pdMS_TO_TICKS(20U));
+            now = speed_now_us_();
+        }
     }
-    if((esp_http_client_fetch_headers(h) < 0) || (esp_http_client_get_status_code(h) != 200))
+    if(s_cancel || !s_streams[0].ok)
     {
-        goto end;
+        speed_streams_stop_();
+        return false;
     }
 
     speed_probe_start_();
     speed_meter_start_(&m);
-    while(!s_cancel && ((speed_now_us_() - m.t_start) < SPEED_TEST_DOWN_US))
+    s_snap_n = 0U;
+    total = speed_streams_bytes_();
+    m.bytes = total;
+    m.bytes_sample = total;
+    t_prev = m.t_start;
+    b_prev = total;
+    t_last_add = m.t_start;
+    t_snap = m.t_start;
+    now = m.t_start;
+    speed_snap_(now, total);
+
+    while(!s_cancel && ((now - m.t_start) < dur))
     {
-        const int n = esp_http_client_read(h, buf, SPEED_TEST_CHUNK);
-        if(n <= 0)
+        vTaskDelay(pdMS_TO_TICKS(SPEED_TEST_POLL_MS));
+        now = speed_now_us_();
+        total = speed_streams_bytes_();
+        speed_meter_add_(&m, total - m.bytes);
+        if((now - t_snap) >= SPEED_TEST_SAMPLE_US)
         {
-            break;
+            speed_snap_(now, total);
+            t_snap = now;
         }
-        speed_meter_add_(&m, n);
+        if(speed_streams_alive_() == 0U)
+        {
+            break; /* every connection has dropped */
+        }
+        if(ramping && ((now - t_prev) >= SPEED_TEST_RAMP_STEP_US))
+        {
+            const float r = speed_mbps_(total - b_prev, now - t_prev);
+            t_prev = now;
+            b_prev = total;
+            if(r > (best * SPEED_TEST_RAMP_GAIN))
+            {
+                best = r;
+                misses = 0U;
+                if((open < max) && speed_stream_start_(&s_streams[open], up))
+                {
+                    open++;
+                    s_run.streams_live = (uint8_t)open;
+                    t_last_add = now;
+                }
+                else
+                {
+                    ramping = false; /* at the cap, or no room for another */
+                }
+            }
+            else
+            {
+                if(r > best)
+                {
+                    best = r;
+                }
+                misses++;
+                if(misses >= 2U)
+                {
+                    ramping = false;
+                }
+            }
+        }
     }
-    if(!s_cancel && (m.bytes > 65536))
+
+    for(unsigned i = 0U; i < SPEED_TEST_STREAMS_CAP; i++)
     {
-        s_run.down_mbps = speed_meter_result_(&m);
-        speed_keep_samples_(s_run.down_samples, &s_run.down_count);
-        s_run.have_down = true;
+        s_streams[i].run = false;
+    }
+
+    if(!s_cancel && (total > 65536))
+    {
+        /* Steady part: from a second after the last connection was added,
+         * at most the last few seconds and at least the last two. */
+        int64_t t_from = t_last_add + SPEED_TEST_RAMP_STEP_US;
+        if((now - t_from) > SPEED_TEST_FINAL_US)
+        {
+            t_from = now - SPEED_TEST_FINAL_US;
+        }
+        if((now - t_from) < SPEED_TEST_FINAL_MIN_US)
+        {
+            t_from = now - SPEED_TEST_FINAL_MIN_US;
+        }
+        if(t_from < m.t_start)
+        {
+            t_from = m.t_start;
+        }
+        const float v = speed_snap_rate_(t_from, now, total);
+        if(up)
+        {
+            s_run.up_mbps = v;
+            s_run.up_streams = (uint8_t)open;
+            speed_keep_samples_(s_run.up_samples, &s_run.up_count);
+            s_run.have_up = true;
+        }
+        else
+        {
+            s_run.down_mbps = v;
+            s_run.down_streams = (uint8_t)open;
+            speed_keep_samples_(s_run.down_samples, &s_run.down_count);
+            s_run.have_down = true;
+        }
         ok = true;
     }
-    s_run.lat_down_ms = speed_probe_stop_();
 
-end:
-    speed_http_free_(h);
-    return ok;
-}
-
-static bool speed_measure_up_(char *buf)
-{
-    speed_meter_t m;
-    bool ok = false;
-
-    s_run.phase = SPEED_PH_UP;
-    speed_reset_samples_();
-    (void)memset(buf, 0x5A, SPEED_TEST_CHUNK);
-
-    esp_http_client_handle_t h = speed_http_new_(SPEED_TEST_URL_UP, HTTP_METHOD_POST, SPEED_TEST_HTTP_TIMEOUT);
-    if(h == NULL)
     {
-        return false;
-    }
-    (void)esp_http_client_set_header(h, "Content-Type", "application/octet-stream");
-    if(esp_http_client_open(h, SPEED_TEST_UP_TOTAL) != ESP_OK)
-    {
-        goto end;
-    }
-
-    speed_probe_start_();
-    speed_meter_start_(&m);
-    while(!s_cancel && (m.bytes < (int64_t)SPEED_TEST_UP_TOTAL) &&
-          ((speed_now_us_() - m.t_start) < SPEED_TEST_UP_US))
-    {
-        int len = SPEED_TEST_CHUNK;
-        const int64_t left = (int64_t)SPEED_TEST_UP_TOTAL - m.bytes;
-        if(left < (int64_t)len)
+        const uint32_t lat = speed_probe_stop_();
+        if(up)
         {
-            len = (int)left;
+            s_run.lat_up_ms = lat;
         }
-        const int n = esp_http_client_write(h, buf, len);
-        if(n <= 0)
+        else
         {
-            break;
-        }
-        speed_meter_add_(&m, n);
-    }
-    if(!s_cancel && (m.bytes > 65536))
-    {
-        s_run.up_mbps = speed_meter_result_(&m);
-        speed_keep_samples_(s_run.up_samples, &s_run.up_count);
-        s_run.have_up = true;
-        ok = true;
-        if(m.bytes >= (int64_t)SPEED_TEST_UP_TOTAL)
-        {
-            /* Whole body sent: read the reply so the server ends cleanly. */
-            (void)esp_http_client_fetch_headers(h);
+            s_run.lat_down_ms = lat;
         }
     }
-    s_run.lat_up_ms = speed_probe_stop_();
-
-end:
-    speed_http_free_(h);
+    speed_streams_stop_();
     return ok;
 }
 
@@ -1247,7 +1627,6 @@ static void speed_worker_task_(void *arg)
 {
     (void)arg;
     speed_test_err_t err = SPEED_ERR_NONE;
-    char *buf = NULL;
 
     s_run.phase = SPEED_PH_CONNECT;
     err = speed_wifi_join_();
@@ -1266,23 +1645,17 @@ static void speed_worker_task_(void *arg)
         goto done;
     }
 
-    buf = malloc(SPEED_TEST_CHUNK);
-    if(buf == NULL)
-    {
-        err = SPEED_ERR_MEM;
-        goto done;
-    }
     if(!speed_measure_ping_())
     {
         err = s_cancel ? SPEED_ERR_CANCEL : SPEED_ERR_NET;
         goto done;
     }
-    if(!speed_measure_down_(buf))
+    if(!speed_measure_dir_(false))
     {
         err = s_cancel ? SPEED_ERR_CANCEL : SPEED_ERR_DOWN;
         goto done;
     }
-    if(!speed_measure_up_(buf))
+    if(!speed_measure_dir_(true))
     {
         if(s_cancel)
         {
@@ -1293,7 +1666,6 @@ static void speed_worker_task_(void *arg)
     }
 
 done:
-    free(buf);
     s_run.error = (uint8_t)err;
     s_run.phase = SPEED_PH_DONE;
     s_run.finished = true;
@@ -1303,7 +1675,8 @@ done:
 
 static void speed_start_job_(speed_test_job_t job)
 {
-    if(s_worker_running || s_probe_alive)
+    speed_streams_reap_();
+    if(s_worker_running || s_probe_alive || (speed_streams_alive_() > 0U) || !speed_streams_parked_())
     {
         return;
     }
@@ -1801,6 +2174,12 @@ static void speed_draw_run_(void)
     else
     {
         speed_arrow_(15, 58, phase != SPEED_PH_UP);
+        if(s_run.streams_live > 0U)
+        {
+            char conn[8];
+            (void)snprintf(conn, sizeof(conn), "%uX", (unsigned)s_run.streams_live);
+            speed_tiny_(24, 58, conn);
+        }
         speed_tiny_(108, 58, "MBPS");
     }
 }
@@ -1910,7 +2289,10 @@ static void speed_draw_result_details_(void)
     speed_tiny_(34, 36, line);
 
     speed_tiny_(2, 44, "TEST");
-    speed_tiny_(34, 44, s_use_own_roots ? "1 HTTPS STREAM  CA:APP" : "1 HTTPS STREAM  CA:FW");
+    (void)snprintf(line, sizeof(line), "%uDN %uUP CONN CA:%s",
+                   (unsigned)s_run.down_streams, (unsigned)s_run.up_streams,
+                   s_use_own_roots ? "APP" : "FW");
+    speed_tiny_(34, 44, line);
 
     poom_arduboy_draw_fast_hline(0, 58, ARDUBOY_WIDTH, WHITE);
     speed_tiny_(0, 59, "A:AGAIN");
@@ -2239,16 +2621,28 @@ static void speed_cleanup_(void)
     s_probe_run = false;
     /* Workers stop within one HTTP timeout; wait so they never touch
      * Wi-Fi or freed buffers after the app has gone. */
-    for(unsigned i = 0U; (s_worker_running || s_probe_alive) && (i < 200U); i++)
+    for(unsigned i = 0U; i < SPEED_TEST_STREAMS_CAP; i++)
+    {
+        s_streams[i].run = false;
+    }
+    for(unsigned i = 0U; (s_worker_running || s_probe_alive || (speed_streams_alive_() > 0U)) && (i < 200U); i++)
     {
         vTaskDelay(pdMS_TO_TICKS(100U));
+    }
+    for(unsigned i = 0U; !speed_streams_parked_() && (i < 20U); i++)
+    {
+        speed_streams_reap_();
+        if(!speed_streams_parked_())
+        {
+            vTaskDelay(pdMS_TO_TICKS(10U));
+        }
     }
     if(s_buttons_subscribed)
     {
         (void)poom_sbus_unsubscribe_cb("input/button", speed_button_cb_, s_sbus_user);
         s_buttons_subscribed = false;
     }
-    if(!s_worker_running && !s_probe_alive)
+    if(!s_worker_running && !s_probe_alive && (speed_streams_alive_() == 0U))
     {
         (void)poom_wifi_ctrl_deinit(); /* also drops our event callback */
     }
