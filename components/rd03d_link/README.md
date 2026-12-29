@@ -41,8 +41,7 @@ typedef struct __attribute__((packed)) {
 
 ## API
 
-`rd03d_proto_*` are pure C (no ESP-IDF) and are checked on a PC by
-`tests/host/test_rd03d_proto.c` (`tests/host/run_rd03d_tests.ps1`).
+`rd03d_proto_*` are pure C with no ESP-IDF dependency.
 
 `rd03d_link_start()` brings Wi-Fi up on channel 1 through `poom_wifi_ctrl`
 and registers the ESP-NOW receive callback; decoded frames are queued for

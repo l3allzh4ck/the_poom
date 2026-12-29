@@ -23,8 +23,7 @@
  * The node drops any frame that is not exactly sizeof(rd03d_packet_t) bytes,
  * so every frame this module sends is the full 193-byte envelope.
  *
- * The protocol helpers (rd03d_proto_*) have no ESP-IDF dependency so they
- * can be checked on a PC (tests/host/test_rd03d_proto.c).
+ * The protocol helpers (rd03d_proto_*) have no ESP-IDF dependency.
  */
 
 #include <stdbool.h>

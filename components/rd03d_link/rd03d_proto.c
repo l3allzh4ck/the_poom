@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * RD-03D radar node protocol: envelope build/decode and text-line parsing.
- * No ESP-IDF includes here so the file also builds on a PC for tests.
+ * No ESP-IDF includes here.
  */
 #include "rd03d_link.h"
 
