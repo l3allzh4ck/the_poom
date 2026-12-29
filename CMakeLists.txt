@@ -107,6 +107,9 @@ set(MODULES
     poom_wifi_attacks
     poom_wifi_ctrl
     poom_wifi_mac
+    # components/ (one folder per add-on device link; ESP-IDF finds the
+    # project's components/ folder on its own)
+    rd03d_link
 # zigbee jonathan
 #    zb_cli
 #    open_thread

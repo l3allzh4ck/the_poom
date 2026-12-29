@@ -106,6 +106,7 @@ set(POOM_APP_PACK_REQUIRES
     poom_wifi_scanner
     poom_wifi_spam
     poom_wii
+    rd03d_link
     sd_card
     ws2812
     board

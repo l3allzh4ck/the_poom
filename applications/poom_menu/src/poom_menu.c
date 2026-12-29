@@ -80,6 +80,7 @@
 #include "menu_wifi_action.h"
 #include "menu_findmy_beep.h"
 #include "menu_wardrive_node.h"
+#include "menu_radar.h"
 #include "menu_sd_browser.h"
 #include "menu_sniffer_rt.h"
 #include "menu_sniffer_device.h"
@@ -1175,6 +1176,14 @@ static void action_wardrive_node_(void)
     menu_wardrive_node_show();
 }
 
+/** Opens the RD-03D radar view (Wired Hatters radar node over ESP-NOW). */
+static void action_radar_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_radar_show();
+}
+
 /**
  * @brief Internal helper for `action_polterpoom`.
  *
@@ -1371,6 +1380,7 @@ static const poom_menu_item_t s_apps_maker[] = {
     {"DRONE EMUL", action_drone_emul_},
     //{"DRONE ID", action_droneid_},
     {"I2C", action_i2c_scan_},
+    {"RADAR", action_radar_},
     {"LUA", action_lua_},
     {"EDGE AI", action_edge_ai_},
 };
