@@ -69,23 +69,31 @@
 #define RDR_RESTART_MS      (2500U)  /* no telemetry: send START again */
 #define RDR_LIST_ROWS       (4U)
 
-/* Target filtering - hides RD-03D ghosts (e.g. a fixed wall/metal reflection
- * the sensor keeps reporting) without dropping a real person sitting still.
+/* Target filtering - hides RD-03D ghosts (fixed wall/metal reflections, or a
+ * phantom that only ever micro-jitters in place) without dropping a real person
+ * sitting still. The key test is motion ENERGY, not instantaneous speed: the
+ * sensor quantises speed to +/-8 and wobbles a still return by a few cm, so a
+ * slot is trusted only once it shows a genuine displacement, then kept with a
+ * long grace so a quietly-seated person is not culled.
  *  - DEBOUNCE_FRAMES : a slot must be detected this many frames in a row before
  *    it is drawn, so one-frame blips never show.
- *  - MOVE_TOL_MM     : displacement from the slot's anchor (or any non-zero
- *    speed) above this counts as real movement; at/below it the slot is "still".
- *    Compared against an anchor, not the previous frame, so slow drift still
- *    accumulates into a move.
- *  - STATIC_REJECT_MS: a slot that has not moved for this long is treated as
- *    fixed clutter and hidden. A seated person keeps jittering past MOVE_TOL_MM
- *    (breathing, micro-motion), so they stay; an identical-every-frame ghost
- *    does not and is dropped.
+ *  - SPEED_NOISE     : |speed| at or below this is the RD-03D quantum, not motion.
+ *  - JUMP_MM         : a single-frame move (|dx|+|dy|) above this is a real move
+ *    event - catches a quick gesture a ghost's jitter never reaches.
+ *  - NET_MOVE_MM     : net move from the slot's anchor (|dx|+|dy|) above this is a
+ *    real move event - catches slow walking a per-frame test would miss. A ghost
+ *    wanders only a few cm about a fixed point, so its net stays well under this.
+ *  - MOVER_GRACE_MS  : once a slot has shown a real move it is a confirmed mover;
+ *    it stays drawable this long after its last real move, so a seated person who
+ *    only shifts occasionally is not dropped between shifts. A slot that has NEVER
+ *    made a real move (move_ms == 0) is clutter and never drawn, whatever its age.
  *  - MOVING/STILL_HOLD_MS: how long a slot lingers after its last detection -
- *    recently-moving targets linger to smooth gaps, still ones clear fast. */
+ *    confirmed movers linger to smooth frame gaps, unconfirmed slots clear fast. */
 #define RDR_DEBOUNCE_FRAMES  (3U)
-#define RDR_MOVE_TOL_MM      (40)
-#define RDR_STATIC_REJECT_MS (3000U)
+#define RDR_SPEED_NOISE      (8)
+#define RDR_JUMP_MM          (60)
+#define RDR_NET_MOVE_MM      (250)
+#define RDR_MOVER_GRACE_MS   (8000U)
 #define RDR_MOVING_HOLD_MS   (1200U)
 #define RDR_STILL_HOLD_MS    (250U)
 
@@ -120,13 +128,15 @@ typedef struct {
     uint32_t battery_ms;
     rd03d_target_t targets[RD03D_MAX_TARGETS];
     uint32_t target_ms[RD03D_MAX_TARGETS];
-    /* Per-slot filter state (see RDR_DEBOUNCE_* above); zeroed in rdr_add_. */
-    uint8_t  tgt_hits[RD03D_MAX_TARGETS];      /* consecutive detected frames */
-    bool     tgt_have_pos[RD03D_MAX_TARGETS];  /* anchor below is valid */
-    int32_t  tgt_anchor_x[RD03D_MAX_TARGETS];  /* last position judged a move */
+    /* Per-slot filter state (see RDR_* above); zeroed in rdr_add_. */
+    uint8_t  tgt_hits[RD03D_MAX_TARGETS];       /* consecutive detected frames */
+    bool     tgt_have_pos[RD03D_MAX_TARGETS];   /* anchor / last below are valid */
+    int32_t  tgt_anchor_x[RD03D_MAX_TARGETS];   /* reference for the net-move test */
     int32_t  tgt_anchor_y[RD03D_MAX_TARGETS];
-    uint32_t tgt_move_ms[RD03D_MAX_TARGETS];   /* when the slot last moved */
-    uint32_t tgt_show_until[RD03D_MAX_TARGETS];/* draw while now <= this */
+    int32_t  tgt_last_x[RD03D_MAX_TARGETS];     /* previous frame, for the jump test */
+    int32_t  tgt_last_y[RD03D_MAX_TARGETS];
+    uint32_t tgt_move_ms[RD03D_MAX_TARGETS];    /* last real move; 0 = never moved */
+    uint32_t tgt_show_until[RD03D_MAX_TARGETS]; /* draw while now <= this */
     uint32_t last_data_ms;
     uint32_t sequence;
     uint32_t frames;                  /* telemetry records this session */
@@ -223,39 +233,56 @@ static void rdr_expire_(rdr_session_t *s, uint32_t now)
     }
 }
 
-/* Updates one slot's debounce / movement / linger state from its latest frame.
- * Called once per received TARGET message (UI task context). */
+static bool rdr_target_live_(const rdr_node_t *node, uint8_t id, uint32_t now); /* DEBUG fwd decl */
+
+/* Updates one slot's debounce / motion-energy / linger state from its latest
+ * frame. A slot becomes a "confirmed mover" only on a genuine displacement event
+ * - a frame jump over RDR_JUMP_MM, net travel from its anchor over RDR_NET_MOVE_MM,
+ * or real speed over RDR_SPEED_NOISE - so the +/-8 speed quantum and a few-cm
+ * wobble never qualify and a jitter-only ghost stays unconfirmed. Called once per
+ * received TARGET message (UI task context). */
 static void rdr_update_target_filter_(rdr_node_t *node, uint8_t id, uint32_t now)
 {
     const rd03d_target_t *t = &node->targets[id];
-    bool moved;
+    bool genuine_move = false;
 
     if(!t->detected) {
         node->tgt_hits[id] = 0U;   /* re-arm the debounce after any miss */
         return;
     }
     if(!node->tgt_have_pos[id]) {
-        moved = true;              /* first detection: give it the benefit */
+        /* first sighting: seed anchor + last frame, but this is NOT yet proof of
+         * a real mover - move_ms stays 0 until an actual displacement happens. */
         node->tgt_anchor_x[id] = t->x_mm;
         node->tgt_anchor_y[id] = t->y_mm;
+        node->tgt_last_x[id]   = t->x_mm;
+        node->tgt_last_y[id]   = t->y_mm;
         node->tgt_have_pos[id] = true;
     } else {
-        const int32_t dx = t->x_mm - node->tgt_anchor_x[id];
-        const int32_t dy = t->y_mm - node->tgt_anchor_y[id];
-        const int32_t adx = (dx < 0) ? -dx : dx;
-        const int32_t ady = (dy < 0) ? -dy : dy;
-        moved = (adx > RDR_MOVE_TOL_MM) || (ady > RDR_MOVE_TOL_MM) || (t->speed != 0);
-        if(moved) {                /* re-anchor so slow drift still counts as moving */
+        int32_t spd = t->speed;
+        if(spd < 0) spd = -spd;
+        const int32_t jx = t->x_mm - node->tgt_last_x[id];
+        const int32_t jy = t->y_mm - node->tgt_last_y[id];
+        const int32_t jump = ((jx < 0) ? -jx : jx) + ((jy < 0) ? -jy : jy);
+        const int32_t nx = t->x_mm - node->tgt_anchor_x[id];
+        const int32_t ny = t->y_mm - node->tgt_anchor_y[id];
+        const int32_t net = ((nx < 0) ? -nx : nx) + ((ny < 0) ? -ny : ny);
+        genuine_move = (jump > RDR_JUMP_MM) || (net > RDR_NET_MOVE_MM) ||
+                       (spd > RDR_SPEED_NOISE);
+        if(genuine_move) {         /* re-anchor so net travel accumulates afresh */
             node->tgt_anchor_x[id] = t->x_mm;
             node->tgt_anchor_y[id] = t->y_mm;
         }
+        node->tgt_last_x[id] = t->x_mm;
+        node->tgt_last_y[id] = t->y_mm;
     }
-    if(moved) node->tgt_move_ms[id] = now;
+    if(genuine_move) node->tgt_move_ms[id] = now; /* stays 0 until first real move */
     if(node->tgt_hits[id] < 0xFFU) node->tgt_hits[id]++;
     if(node->tgt_hits[id] >= RDR_DEBOUNCE_FRAMES) {
-        const uint32_t static_ms = (uint32_t)(now - node->tgt_move_ms[id]);
+        const bool mover = (node->tgt_move_ms[id] != 0U) &&
+            ((uint32_t)(now - node->tgt_move_ms[id]) <= RDR_MOVER_GRACE_MS);
         node->tgt_show_until[id] = now +
-            ((static_ms <= RDR_STATIC_REJECT_MS) ? RDR_MOVING_HOLD_MS : RDR_STILL_HOLD_MS);
+            (mover ? RDR_MOVING_HOLD_MS : RDR_STILL_HOLD_MS);
     }
 }
 
@@ -299,6 +326,22 @@ static void rdr_handle_rx_(rdr_session_t *s, const rd03d_rx_t *rx, uint32_t now)
                 node->acked = true; /* streaming to us, even if the ACK was lost */
                 ++node->frames;
                 rdr_update_target_filter_(node, tid, now);
+                /* TEMP DEBUG (local verify branch only, do not ship): dump each
+                 * received TARGET to USB with the app's draw verdict, so the
+                 * laptop can compare raw frames vs what is actually shown.
+                 * ts,seq,id,detected,x,y,dist,ang,spd,shown */
+                printf("DBGRADAR,%lu,%lu,%u,%d,%ld,%ld,%ld,%ld,%ld,%d\n",
+                       (unsigned long)now,
+                       (unsigned long)rx->msg.sequence,
+                       (unsigned)tid,
+                       (int)rx->msg.target.detected,
+                       (long)rx->msg.target.x_mm,
+                       (long)rx->msg.target.y_mm,
+                       (long)rx->msg.target.distance_mm,
+                       (long)rx->msg.target.angle_deg,
+                       (long)rx->msg.target.speed,
+                       (int)rdr_target_live_(node, tid, now));
+                fflush(stdout);
             }
             break;
         default:
@@ -436,13 +479,15 @@ static void rdr_draw_cone_(const rdr_session_t *s)
 }
 
 /* Whether slot `id` should be drawn now: debounced in, still within its linger
- * window, and not rejected as fixed clutter. State is maintained by
- * rdr_update_target_filter_(); this is a pure read. */
+ * window, and a confirmed mover (has made a real move within RDR_MOVER_GRACE_MS).
+ * A slot that has never made a real move is clutter and is never drawn. State is
+ * maintained by rdr_update_target_filter_(); this is a pure read. */
 static bool rdr_target_live_(const rdr_node_t *node, uint8_t id, uint32_t now)
 {
     if(node->tgt_show_until[id] == 0U) return false;                 /* not yet debounced in */
     if((int32_t)(now - node->tgt_show_until[id]) > 0) return false;  /* linger expired */
-    if((uint32_t)(now - node->tgt_move_ms[id]) > RDR_STATIC_REJECT_MS) return false; /* fixed clutter */
+    if(node->tgt_move_ms[id] == 0U) return false;                    /* never a real mover: clutter */
+    if((uint32_t)(now - node->tgt_move_ms[id]) > RDR_MOVER_GRACE_MS) return false; /* mover status lapsed */
     return true;
 }
 
