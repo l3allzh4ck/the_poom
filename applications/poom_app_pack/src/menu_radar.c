@@ -65,9 +65,29 @@
 #define RDR_TICK_MS         (50U)
 #define RDR_MAX_NODES       (8U)
 #define RDR_NODE_TIMEOUT_MS (10000U) /* drop a node not heard for 10 s */
-#define RDR_DATA_TIMEOUT_MS (1200U)  /* target older than this is hidden */
+#define RDR_DATA_TIMEOUT_MS (1200U)  /* node-level: no telemetry for this long = stale */
 #define RDR_RESTART_MS      (2500U)  /* no telemetry: send START again */
 #define RDR_LIST_ROWS       (4U)
+
+/* Target filtering - hides RD-03D ghosts (e.g. a fixed wall/metal reflection
+ * the sensor keeps reporting) without dropping a real person sitting still.
+ *  - DEBOUNCE_FRAMES : a slot must be detected this many frames in a row before
+ *    it is drawn, so one-frame blips never show.
+ *  - MOVE_TOL_MM     : displacement from the slot's anchor (or any non-zero
+ *    speed) above this counts as real movement; at/below it the slot is "still".
+ *    Compared against an anchor, not the previous frame, so slow drift still
+ *    accumulates into a move.
+ *  - STATIC_REJECT_MS: a slot that has not moved for this long is treated as
+ *    fixed clutter and hidden. A seated person keeps jittering past MOVE_TOL_MM
+ *    (breathing, micro-motion), so they stay; an identical-every-frame ghost
+ *    does not and is dropped.
+ *  - MOVING/STILL_HOLD_MS: how long a slot lingers after its last detection -
+ *    recently-moving targets linger to smooth gaps, still ones clear fast. */
+#define RDR_DEBOUNCE_FRAMES  (3U)
+#define RDR_MOVE_TOL_MM      (40)
+#define RDR_STATIC_REJECT_MS (3000U)
+#define RDR_MOVING_HOLD_MS   (1200U)
+#define RDR_STILL_HOLD_MS    (250U)
 
 /* Cone geometry on the 128x64 OLED. */
 #define RDR_APEX_X          (64)
@@ -100,6 +120,13 @@ typedef struct {
     uint32_t battery_ms;
     rd03d_target_t targets[RD03D_MAX_TARGETS];
     uint32_t target_ms[RD03D_MAX_TARGETS];
+    /* Per-slot filter state (see RDR_DEBOUNCE_* above); zeroed in rdr_add_. */
+    uint8_t  tgt_hits[RD03D_MAX_TARGETS];      /* consecutive detected frames */
+    bool     tgt_have_pos[RD03D_MAX_TARGETS];  /* anchor below is valid */
+    int32_t  tgt_anchor_x[RD03D_MAX_TARGETS];  /* last position judged a move */
+    int32_t  tgt_anchor_y[RD03D_MAX_TARGETS];
+    uint32_t tgt_move_ms[RD03D_MAX_TARGETS];   /* when the slot last moved */
+    uint32_t tgt_show_until[RD03D_MAX_TARGETS];/* draw while now <= this */
     uint32_t last_data_ms;
     uint32_t sequence;
     uint32_t frames;                  /* telemetry records this session */
@@ -196,6 +223,42 @@ static void rdr_expire_(rdr_session_t *s, uint32_t now)
     }
 }
 
+/* Updates one slot's debounce / movement / linger state from its latest frame.
+ * Called once per received TARGET message (UI task context). */
+static void rdr_update_target_filter_(rdr_node_t *node, uint8_t id, uint32_t now)
+{
+    const rd03d_target_t *t = &node->targets[id];
+    bool moved;
+
+    if(!t->detected) {
+        node->tgt_hits[id] = 0U;   /* re-arm the debounce after any miss */
+        return;
+    }
+    if(!node->tgt_have_pos[id]) {
+        moved = true;              /* first detection: give it the benefit */
+        node->tgt_anchor_x[id] = t->x_mm;
+        node->tgt_anchor_y[id] = t->y_mm;
+        node->tgt_have_pos[id] = true;
+    } else {
+        const int32_t dx = t->x_mm - node->tgt_anchor_x[id];
+        const int32_t dy = t->y_mm - node->tgt_anchor_y[id];
+        const int32_t adx = (dx < 0) ? -dx : dx;
+        const int32_t ady = (dy < 0) ? -dy : dy;
+        moved = (adx > RDR_MOVE_TOL_MM) || (ady > RDR_MOVE_TOL_MM) || (t->speed != 0);
+        if(moved) {                /* re-anchor so slow drift still counts as moving */
+            node->tgt_anchor_x[id] = t->x_mm;
+            node->tgt_anchor_y[id] = t->y_mm;
+        }
+    }
+    if(moved) node->tgt_move_ms[id] = now;
+    if(node->tgt_hits[id] < 0xFFU) node->tgt_hits[id]++;
+    if(node->tgt_hits[id] >= RDR_DEBOUNCE_FRAMES) {
+        const uint32_t static_ms = (uint32_t)(now - node->tgt_move_ms[id]);
+        node->tgt_show_until[id] = now +
+            ((static_ms <= RDR_STATIC_REJECT_MS) ? RDR_MOVING_HOLD_MS : RDR_STILL_HOLD_MS);
+    }
+}
+
 static void rdr_handle_rx_(rdr_session_t *s, const rd03d_rx_t *rx, uint32_t now)
 {
     int idx = rdr_find_(s, rx->mac);
@@ -228,12 +291,14 @@ static void rdr_handle_rx_(rdr_session_t *s, const rd03d_rx_t *rx, uint32_t now)
             break;
         case RD03D_MSG_TARGET:
             if(rx->msg.target_id < RD03D_MAX_TARGETS) {
-                node->targets[rx->msg.target_id] = rx->msg.target;
-                node->target_ms[rx->msg.target_id] = now;
+                const uint8_t tid = rx->msg.target_id;
+                node->targets[tid] = rx->msg.target;
+                node->target_ms[tid] = now;
                 node->sequence = rx->msg.sequence;
                 node->last_data_ms = now;
                 node->acked = true; /* streaming to us, even if the ACK was lost */
                 ++node->frames;
+                rdr_update_target_filter_(node, tid, now);
             }
             break;
         default:
@@ -370,10 +435,15 @@ static void rdr_draw_cone_(const rdr_session_t *s)
     poom_arduboy_fill_rect((int16_t)(RDR_APEX_X - 2), (int16_t)(RDR_APEX_Y - 2), 5, 3, WHITE);
 }
 
+/* Whether slot `id` should be drawn now: debounced in, still within its linger
+ * window, and not rejected as fixed clutter. State is maintained by
+ * rdr_update_target_filter_(); this is a pure read. */
 static bool rdr_target_live_(const rdr_node_t *node, uint8_t id, uint32_t now)
 {
-    return node->target_ms[id] != 0U && (uint32_t)(now - node->target_ms[id]) <= RDR_DATA_TIMEOUT_MS &&
-           node->targets[id].detected;
+    if(node->tgt_show_until[id] == 0U) return false;                 /* not yet debounced in */
+    if((int32_t)(now - node->tgt_show_until[id]) > 0) return false;  /* linger expired */
+    if((uint32_t)(now - node->tgt_move_ms[id]) > RDR_STATIC_REJECT_MS) return false; /* fixed clutter */
+    return true;
 }
 
 static void rdr_draw_radar_(rdr_session_t *s)
