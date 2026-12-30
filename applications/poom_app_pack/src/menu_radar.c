@@ -283,8 +283,12 @@ static void rdr_update_target_filter_(rdr_node_t *node, uint8_t id, uint32_t now
     if(genuine_move) node->tgt_move_ms[id] = now; /* stays 0 until first real move */
     if(node->tgt_hits[id] < 0xFFU) node->tgt_hits[id]++;
     if(node->tgt_hits[id] >= RDR_DEBOUNCE_FRAMES) {
-        const bool mover = (node->tgt_move_ms[id] != 0U) &&
-            ((uint32_t)(now - node->tgt_move_ms[id]) <= RDR_MOVER_GRACE_MS);
+        /* Slot 0 (the primary track) always gets the long linger so brief
+         * detection gaps never drop the person in front; secondary slots linger
+         * long only while they are a recently-confirmed mover. */
+        const bool mover = (id == 0U) ||
+            ((node->tgt_move_ms[id] != 0U) &&
+             ((uint32_t)(now - node->tgt_move_ms[id]) <= RDR_MOVER_GRACE_MS));
         node->tgt_show_until[id] = now +
             (mover ? RDR_MOVING_HOLD_MS : RDR_STILL_HOLD_MS);
     }
@@ -482,15 +486,20 @@ static void rdr_draw_cone_(const rdr_session_t *s)
     poom_arduboy_fill_rect((int16_t)(RDR_APEX_X - 2), (int16_t)(RDR_APEX_Y - 2), 5, 3, WHITE);
 }
 
-/* Whether slot `id` should be drawn now: debounced in, still within its linger
- * window, and a confirmed mover (has made a real move within RDR_MOVER_GRACE_MS).
- * A slot that has never made a real move is clutter and is never drawn. State is
- * maintained by rdr_update_target_filter_(); this is a pure read. */
+/* Whether slot `id` should be drawn now. Slot 0 is the RD-03D's primary track -
+ * the nearest/strongest return, which in front-facing use is the person holding
+ * or seated at the POOM - so it is drawn as soon as it debounces in, with no
+ * motion gate: no registration lag, and a dead-still person never drops. Phantoms
+ * consistently appear as secondary tracks (slots 1-2, farther out), which keep the
+ * strict motion-energy gate: shown only once they have genuinely moved and while
+ * that remains recent. State is maintained by rdr_update_target_filter_(); this is
+ * a pure read. */
 static bool rdr_target_live_(const rdr_node_t *node, uint8_t id, uint32_t now)
 {
     if(node->tgt_show_until[id] == 0U) return false;                 /* not yet debounced in */
     if((int32_t)(now - node->tgt_show_until[id]) > 0) return false;  /* linger expired */
-    if(node->tgt_move_ms[id] == 0U) return false;                    /* never a real mover: clutter */
+    if(id == 0U) return true;                                        /* primary track: no motion gate */
+    if(node->tgt_move_ms[id] == 0U) return false;                    /* secondary, never moved: clutter */
     if((uint32_t)(now - node->tgt_move_ms[id]) > RDR_MOVER_GRACE_MS) return false; /* mover status lapsed */
     return true;
 }
