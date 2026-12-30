@@ -250,9 +250,13 @@ static void rdr_update_target_filter_(rdr_node_t *node, uint8_t id, uint32_t now
         node->tgt_hits[id] = 0U;   /* re-arm the debounce after any miss */
         return;
     }
-    if(!node->tgt_have_pos[id]) {
-        /* first sighting: seed anchor + last frame, but this is NOT yet proof of
-         * a real mover - move_ms stays 0 until an actual displacement happens. */
+    if(!node->tgt_have_pos[id] || node->tgt_hits[id] == 0U) {
+        /* First sighting, or re-acquired after a miss (tgt_hits was reset to 0 on
+         * the gap): seed anchor + last frame and do NOT count this as motion. This
+         * keeps the jump test strictly between consecutive detected frames, so a
+         * flickery blip that vanishes and reappears elsewhere is never mistaken for
+         * a big move and promoted. move_ms is left untouched, so an already-
+         * confirmed mover keeps its status across brief dropouts via the grace. */
         node->tgt_anchor_x[id] = t->x_mm;
         node->tgt_anchor_y[id] = t->y_mm;
         node->tgt_last_x[id]   = t->x_mm;
