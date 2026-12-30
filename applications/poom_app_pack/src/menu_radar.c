@@ -233,8 +233,6 @@ static void rdr_expire_(rdr_session_t *s, uint32_t now)
     }
 }
 
-static bool rdr_target_live_(const rdr_node_t *node, uint8_t id, uint32_t now); /* DEBUG fwd decl */
-
 /* Updates one slot's debounce / motion-energy / linger state from its latest
  * frame. A slot becomes a "confirmed mover" only on a genuine displacement event
  * - a frame jump over RDR_JUMP_MM, net travel from its anchor over RDR_NET_MOVE_MM,
@@ -334,22 +332,6 @@ static void rdr_handle_rx_(rdr_session_t *s, const rd03d_rx_t *rx, uint32_t now)
                 node->acked = true; /* streaming to us, even if the ACK was lost */
                 ++node->frames;
                 rdr_update_target_filter_(node, tid, now);
-                /* TEMP DEBUG (local verify branch only, do not ship): dump each
-                 * received TARGET to USB with the app's draw verdict, so the
-                 * laptop can compare raw frames vs what is actually shown.
-                 * ts,seq,id,detected,x,y,dist,ang,spd,shown */
-                printf("DBGRADAR,%lu,%lu,%u,%d,%ld,%ld,%ld,%ld,%ld,%d\n",
-                       (unsigned long)now,
-                       (unsigned long)rx->msg.sequence,
-                       (unsigned)tid,
-                       (int)rx->msg.target.detected,
-                       (long)rx->msg.target.x_mm,
-                       (long)rx->msg.target.y_mm,
-                       (long)rx->msg.target.distance_mm,
-                       (long)rx->msg.target.angle_deg,
-                       (long)rx->msg.target.speed,
-                       (int)rdr_target_live_(node, tid, now));
-                fflush(stdout);
             }
             break;
         default:
