@@ -8,10 +8,16 @@
  *               name, with signal strength.  UP/DOWN pick, A connects,
  *               B returns to the menu.
  *   RADAR view  100-degree cone, sensor at the bottom centre, four range
- *               rings, up to three targets.  UP/DOWN zoom (2/4/8 m),
- *               LEFT picks which target the readout shows, RIGHT mirrors
- *               left/right, A re-sends START, B stops the node and goes
- *               back to the list.
+ *               rings, up to three targets, filling the full screen height.
+ *               HUD: range + target count top-left, battery top-right, the
+ *               focused target's distance (bottom-left) and angle
+ *               (bottom-right) in large digits.  A hollow circle marks where
+ *               a validated target was last seen after it drops off; all of
+ *               these "ghosts" clear as soon as a new target is acquired.
+ *               UP zooms out / DOWN zooms in (2/4/8 m), LEFT picks which
+ *               target the readout shows, RIGHT mirrors left/right, A
+ *               re-sends START, hold A clears ghosts and refreshes the
+ *               radar, B stops the node and goes back to the list.
  *
  * The node streams to whichever host last sent RADAR_START, so connecting
  * from the POOM takes the stream from any other receiver (a Banshee).
@@ -59,6 +65,9 @@
 #ifndef BUTTON_SINGLE_CLICK
 #define BUTTON_SINGLE_CLICK (4U)
 #endif
+#ifndef BUTTON_LONG_PRESS_START
+#define BUTTON_LONG_PRESS_START (7U)
+#endif
 
 #define RDR_UI_STACK        (4096U)
 #define RDR_UI_PRIO         (4U)
@@ -96,11 +105,14 @@
 #define RDR_MOVER_GRACE_MS   (8000U)
 #define RDR_MOVING_HOLD_MS   (1200U)
 #define RDR_STILL_HOLD_MS    (250U)
+/* A target must have been drawn this long before it leaves a last-seen ghost,
+ * so a short blip never leaves a mark. */
+#define RDR_GHOST_MIN_LIVE_MS (1000U)
 
 /* Cone geometry on the 128x64 OLED. */
 #define RDR_APEX_X          (64)
 #define RDR_APEX_Y          (63)
-#define RDR_RADIUS_PX       (56)
+#define RDR_RADIUS_PX       (62) /* outer ring reaches row 1 */
 #define RDR_HALF_ANGLE_DEG  (50)
 #define RDR_ARC_STEP_DEG    (5)
 #define RDR_ARC_POINTS      ((2 * RDR_HALF_ANGLE_DEG / RDR_ARC_STEP_DEG) + 1)
@@ -142,7 +154,7 @@ typedef struct {
     uint32_t frames;                  /* telemetry records this session */
 } rdr_node_t;
 
-typedef struct { uint8_t button; } rdr_button_t;
+typedef struct { uint8_t button; uint8_t event; } rdr_button_t;
 
 typedef struct {
     QueueHandle_t buttons;
@@ -159,6 +171,14 @@ typedef struct {
     bool mirror;
     int16_t arc_dx[RDR_ARC_POINTS];   /* unit-circle points, x1000 */
     int16_t arc_dy[RDR_ARC_POINTS];
+    /* Last-seen ghosts for the active node (see rdr_update_ghosts_). */
+    bool     was_live[RD03D_MAX_TARGETS];
+    uint32_t live_since_ms[RD03D_MAX_TARGETS];
+    int32_t  live_x_mm[RD03D_MAX_TARGETS];   /* last drawn position */
+    int32_t  live_y_mm[RD03D_MAX_TARGETS];
+    bool     ghost_used[RD03D_MAX_TARGETS];
+    int32_t  ghost_x_mm[RD03D_MAX_TARGETS];
+    int32_t  ghost_y_mm[RD03D_MAX_TARGETS];
 } rdr_session_t;
 
 static rdr_session_t *s_rdr = NULL;
@@ -433,7 +453,7 @@ static bool rdr_project_(const rdr_session_t *s, int32_t x_mm, int32_t y_mm, int
     *py = (int16_t)(RDR_APEX_Y - (y * RDR_RADIUS_PX) / range);
     if(*px < 2) *px = 2;
     if(*px > ARDUBOY_WIDTH - 3) *px = ARDUBOY_WIDTH - 3;
-    if(*py < 10) *py = 10;
+    if(*py < 3) *py = 3;
     if(*py > RDR_APEX_Y - 1) *py = RDR_APEX_Y - 1;
     return inside;
 }
@@ -486,22 +506,116 @@ static bool rdr_target_live_(const rdr_node_t *node, uint8_t id, uint32_t now)
     return true;
 }
 
+/* Clears every last-seen ghost and the live-tracking state behind them. */
+static void rdr_clear_ghosts_(rdr_session_t *s)
+{
+    memset(s->was_live, 0, sizeof(s->was_live));
+    memset(s->live_since_ms, 0, sizeof(s->live_since_ms));
+    memset(s->ghost_used, 0, sizeof(s->ghost_used));
+}
+
+/* Tracks which slots are drawn this frame. A slot that has been drawn for at
+ * least RDR_GHOST_MIN_LIVE_MS leaves a ghost at its last drawn position when it
+ * drops off. Because slot numbers cannot tell two people apart, any newly
+ * acquired target clears all ghosts and the picture starts fresh. */
+static void rdr_update_ghosts_(rdr_session_t *s, const rdr_node_t *node, uint32_t now)
+{
+    bool live[RD03D_MAX_TARGETS];
+    bool acquired = false;
+
+    for(uint8_t id = 0U; id < RD03D_MAX_TARGETS; ++id) {
+        live[id] = (node != NULL) && rdr_target_live_(node, id, now);
+        if(live[id] && !s->was_live[id]) acquired = true;
+    }
+    if(acquired) memset(s->ghost_used, 0, sizeof(s->ghost_used));
+
+    for(uint8_t id = 0U; id < RD03D_MAX_TARGETS; ++id) {
+        if(live[id]) {
+            if(!s->was_live[id]) s->live_since_ms[id] = now;
+            s->live_x_mm[id] = node->targets[id].x_mm;
+            s->live_y_mm[id] = node->targets[id].y_mm;
+        } else if(s->was_live[id] &&
+                  (uint32_t)(now - s->live_since_ms[id]) >= RDR_GHOST_MIN_LIVE_MS) {
+            s->ghost_used[id] = true;
+            s->ghost_x_mm[id] = s->live_x_mm[id];
+            s->ghost_y_mm[id] = s->live_y_mm[id];
+        }
+        s->was_live[id] = live[id];
+    }
+}
+
+/* Size-2 digits with the '.' packed narrow (one print per character). Text
+ * size 2 only draws at y <= 48 (print() stops below that). */
+static int16_t rdr_big_width_(const char *text)
+{
+    int16_t w = 0;
+    for(const char *c = text; *c != '\0'; ++c) w = (int16_t)(w + ((*c == '.') ? 6 : 12));
+    return (w > 0) ? (int16_t)(w - 2) : 0;
+}
+
+static void rdr_draw_big_(int16_t x, int16_t y, const char *text)
+{
+    char one[2] = {'\0', '\0'};
+    poom_arduboy_set_text_size(2);
+    for(const char *c = text; *c != '\0'; ++c) {
+        one[0] = *c;
+        if(*c == '.') {
+            poom_arduboy_set_cursor((int16_t)(x - 2), y);
+            (void)poom_arduboy_print(one);
+            x = (int16_t)(x + 6);
+        } else {
+            poom_arduboy_set_cursor(x, y);
+            (void)poom_arduboy_print(one);
+            x = (int16_t)(x + 12);
+        }
+    }
+    poom_arduboy_set_text_size(1);
+}
+
+/* 4x4 degree ring drawn from pixels (the fonts have no degree sign). */
+static void rdr_draw_degree_(int16_t x, int16_t y)
+{
+    poom_arduboy_draw_fast_hline((int16_t)(x + 1), y, 2, WHITE);
+    poom_arduboy_draw_fast_hline((int16_t)(x + 1), (int16_t)(y + 3), 2, WHITE);
+    poom_arduboy_draw_fast_vline(x, (int16_t)(y + 1), 2, WHITE);
+    poom_arduboy_draw_fast_vline((int16_t)(x + 3), (int16_t)(y + 1), 2, WHITE);
+}
+
+/* 12x6 battery icon at (x, y); pct < 0 draws it empty. */
+static void rdr_draw_battery_(int16_t x, int16_t y, int pct)
+{
+    poom_arduboy_draw_rect(x, y, 11, 6, WHITE);
+    poom_arduboy_fill_rect((int16_t)(x + 11), (int16_t)(y + 2), 1, 2, WHITE);
+    if(pct > 100) pct = 100;
+    if(pct > 0) {
+        const int16_t n = (int16_t)((7 * pct + 50) / 100);
+        if(n > 0) poom_arduboy_fill_rect((int16_t)(x + 2), (int16_t)(y + 2), n, 2, WHITE);
+    }
+}
+
 static void rdr_draw_radar_(rdr_session_t *s)
 {
     const uint32_t now = rdr_now_ms_();
     const rdr_node_t *node = (s->active >= 0) ? &s->nodes[s->active] : NULL;
     const bool fresh = node != NULL && node->last_data_ms != 0U &&
                        (uint32_t)(now - node->last_data_ms) <= RDR_DATA_TIMEOUT_MS;
+    const bool focus_live = node != NULL && rdr_target_live_(node, s->focus, now);
     char line[40];
     uint8_t live = 0U;
+    int16_t w;
+
+    rdr_update_ghosts_(s, node, now);
 
     poom_arduboy_clear();
     rdr_draw_cone_(s);
 
-    /* Range label at the bottom-left, outside the cone. */
-    (void)snprintf(line, sizeof(line), "%dM", (int)(s_rdr_ranges_mm[s->range_idx] / 1000));
-    poom_arduboy_draw_tiny_text(1, 58, line, WHITE);
-    if(s->mirror) poom_arduboy_draw_tiny_text(1, 51, "FLIP", WHITE);
+    /* Last-seen ghosts: hollow circles, under the live markers. */
+    for(uint8_t id = 0U; id < RD03D_MAX_TARGETS; ++id) {
+        int16_t px, py;
+        if(!s->ghost_used[id]) continue;
+        (void)rdr_project_(s, s->ghost_x_mm[id], s->ghost_y_mm[id], &px, &py);
+        poom_arduboy_draw_circle(px, py, 2, WHITE);
+    }
 
     if(node != NULL) {
         for(uint8_t id = 0U; id < RD03D_MAX_TARGETS; ++id) {
@@ -523,39 +637,82 @@ static void rdr_draw_radar_(rdr_session_t *s)
         }
     }
 
-    /* Top line: readout for the focused target, battery on the right. */
-    if(node != NULL && rdr_target_live_(node, s->focus, now)) {
-        const rd03d_target_t *t = &node->targets[s->focus];
-        const int32_t d = (t->distance_mm > 0) ? t->distance_mm : 0;
-        (void)snprintf(line, sizeof(line), "T%u %ld.%02ldM %ldDEG %ld",
-                       (unsigned)(s->focus + 1U), (long)(d / 1000), (long)((d % 1000) / 10),
-                       (long)(s->mirror ? -t->angle_deg : t->angle_deg), (long)t->speed);
-    } else if(fresh) {
-        (void)snprintf(line, sizeof(line), "T%u --  %u SEEN", (unsigned)(s->focus + 1U), (unsigned)live);
-    } else {
-        (void)snprintf(line, sizeof(line), "%s", node ? node->name : "NO RADAR");
-    }
-    poom_arduboy_draw_tiny_text(0, 0, line, WHITE);
+    /* Top-left: range, live target count, mirror flag (outside the cone). */
+    (void)snprintf(line, sizeof(line), "%dM", (int)(s_rdr_ranges_mm[s->range_idx] / 1000));
+    poom_arduboy_draw_tiny_text(1, 1, line, WHITE);
+    (void)snprintf(line, sizeof(line), "%u TGT", (unsigned)live);
+    poom_arduboy_draw_tiny_text(1, 8, line, WHITE);
+    if(s->mirror) poom_arduboy_draw_tiny_text(1, 15, "FLIP", WHITE);
 
-    if(node != NULL) {
-        if(node->battery_percent >= 0) (void)snprintf(line, sizeof(line), "%d%%", (int)node->battery_percent);
-        else (void)snprintf(line, sizeof(line), "BAT?");
-        poom_arduboy_set_cursor((int16_t)(ARDUBOY_WIDTH - (int16_t)(strlen(line) * 6U)), 0);
-        (void)poom_arduboy_print(line);
+    /* Top-right: battery icon + percent, speed, link blink. */
+    if(node != NULL && node->battery_percent >= 0) {
+        rdr_draw_battery_(115, 1, (int)node->battery_percent);
+        (void)snprintf(line, sizeof(line), "%d", (int)node->battery_percent);
+    } else {
+        rdr_draw_battery_(115, 1, -1);
+        (void)snprintf(line, sizeof(line), "--");
+    }
+    poom_arduboy_draw_tiny_text((int16_t)(113 - poom_arduboy_tiny_text_width(line)), 1, line, WHITE);
+    if(focus_live) (void)snprintf(line, sizeof(line), "SPD %ld", (long)node->targets[s->focus].speed);
+    else (void)snprintf(line, sizeof(line), "SPD -");
+    w = poom_arduboy_tiny_text_width(line);
+    /* Black cut-out so the outer ring never runs through the text. */
+    poom_arduboy_fill_rect((int16_t)(121 - w - 1), 7, (int16_t)(w + 2), 7, BLACK);
+    poom_arduboy_draw_tiny_text((int16_t)(121 - w), 8, line, WHITE);
+    if(fresh && rdr_blink_()) poom_arduboy_fill_rect(124, 9, 3, 3, WHITE);
+
+    /* Bottom-left: focused target's distance in large digits. */
+    (void)snprintf(line, sizeof(line), "T%u DIST", (unsigned)(s->focus + 1U));
+    poom_arduboy_draw_tiny_text(0, 40, line, WHITE);
+    if(focus_live) {
+        int32_t d = node->targets[s->focus].distance_mm;
+        if(d < 0) d = 0;
+        if(d > 9990) d = 9990;
+        (void)snprintf(line, sizeof(line), "%ld.%02ld", (long)(d / 1000), (long)((d % 1000) / 10));
+    } else {
+        (void)snprintf(line, sizeof(line), "-.--");
+    }
+    rdr_draw_big_(0, 48, line);
+    poom_arduboy_draw_tiny_text((int16_t)(rdr_big_width_(line) + 2), 58, "M", WHITE);
+
+    /* Bottom-right: focused target's angle in large digits. */
+    poom_arduboy_draw_tiny_text((int16_t)(ARDUBOY_WIDTH - 1 - poom_arduboy_tiny_text_width("ANGLE")), 40,
+                                "ANGLE", WHITE);
+    if(focus_live) {
+        const int32_t a = node->targets[s->focus].angle_deg;
+        (void)snprintf(line, sizeof(line), "%ld", (long)(s->mirror ? -a : a));
+        rdr_draw_big_((int16_t)(ARDUBOY_WIDTH - 6 - rdr_big_width_(line)), 48, line);
+        rdr_draw_degree_(ARDUBOY_WIDTH - 4, 48);
+    } else {
+        /* Same right edge as the digits: print() wraps past x = 116 at size 2. */
+        rdr_draw_big_((int16_t)(ARDUBOY_WIDTH - 6 - rdr_big_width_("--")), 48, "--");
     }
 
-    /* Link state at the bottom-right. */
-    if(fresh) {
-        if(rdr_blink_()) poom_arduboy_fill_rect(ARDUBOY_WIDTH - 4, 59, 3, 3, WHITE);
-        (void)snprintf(line, sizeof(line), "%u TGT", (unsigned)live);
-        poom_arduboy_draw_tiny_text((int16_t)(ARDUBOY_WIDTH - 6 - poom_arduboy_tiny_text_width(line)), 58, line, WHITE);
-    } else {
+    if(!fresh) {
         poom_arduboy_fill_rect(24, 26, 80, 22, BLACK);
         poom_arduboy_draw_rect(24, 26, 80, 22, WHITE);
         rdr_center_tiny_(30, (node != NULL && node->acked) ? "NO DATA" : (rdr_blink_() ? "CONNECTING.." : "CONNECTING"));
         rdr_center_tiny_(39, "A:RETRY B:LIST");
     }
     poom_arduboy_display();
+}
+
+/* Hold A: wipe the ghosts and every slot's filter state, then ask the node to
+ * stream again, so the picture rebuilds from live data only. */
+static void rdr_refresh_(rdr_session_t *s)
+{
+    rdr_clear_ghosts_(s);
+    if(s->active >= 0 && s->nodes[s->active].used) {
+        rdr_node_t *node = &s->nodes[s->active];
+        memset(node->targets, 0, sizeof(node->targets));
+        memset(node->target_ms, 0, sizeof(node->target_ms));
+        memset(node->tgt_hits, 0, sizeof(node->tgt_hits));
+        memset(node->tgt_have_pos, 0, sizeof(node->tgt_have_pos));
+        memset(node->tgt_move_ms, 0, sizeof(node->tgt_move_ms));
+        memset(node->tgt_show_until, 0, sizeof(node->tgt_show_until));
+        s->last_start_ms = rdr_now_ms_();
+        (void)rd03d_link_send_start(node->mac);
+    }
 }
 
 /* ======================================================================
@@ -568,6 +725,7 @@ static void rdr_connect_(rdr_session_t *s, int idx)
     s->active = (int8_t)idx;
     s->view = RDR_VIEW_RADAR;
     s->focus = 0U;
+    rdr_clear_ghosts_(s);
     s->nodes[idx].acked = false;
     s->nodes[idx].last_data_ms = 0U;
     memset(s->nodes[idx].target_ms, 0, sizeof(s->nodes[idx].target_ms));
@@ -583,6 +741,7 @@ static void rdr_disconnect_(rdr_session_t *s)
     }
     s->active = -1;
     s->view = RDR_VIEW_LIST;
+    rdr_clear_ghosts_(s);
 }
 
 static void rdr_buttons_(const poom_sbus_msg_t *msg, void *user)
@@ -592,8 +751,9 @@ static void rdr_buttons_(const poom_sbus_msg_t *msg, void *user)
     (void)user;
     if(s_rdr == NULL || msg == NULL || msg->len < sizeof(event) || s_rdr->buttons == NULL) return;
     memcpy(&event, msg->data, sizeof(event));
-    if(event.event != BUTTON_SINGLE_CLICK) return;
+    if(event.event != BUTTON_SINGLE_CLICK && event.event != BUTTON_LONG_PRESS_START) return;
     button.button = event.button;
+    button.event = event.event;
     (void)xQueueSend(s_rdr->buttons, &button, 0U);
 }
 
@@ -615,8 +775,13 @@ static void rdr_exit_(void)
 }
 
 /* Returns false when the app should exit. */
-static bool rdr_handle_button_(rdr_session_t *s, uint8_t btn)
+static bool rdr_handle_button_(rdr_session_t *s, uint8_t btn, uint8_t evt)
 {
+    if(evt == BUTTON_LONG_PRESS_START) {
+        /* Only hold A in the RADAR view does anything. */
+        if(s->view == RDR_VIEW_RADAR && btn == BTN_A) rdr_refresh_(s);
+        return true;
+    }
     if(s->view == RDR_VIEW_LIST) {
         uint8_t order[RDR_MAX_NODES];
         const uint8_t n = rdr_list_(s, order);
@@ -631,11 +796,11 @@ static bool rdr_handle_button_(rdr_session_t *s, uint8_t btn)
         case BTN_B:
             rdr_disconnect_(s);
             break;
-        case BTN_UP:
-            if(s->range_idx > 0U) --s->range_idx;
-            break;
-        case BTN_DOWN:
+        case BTN_UP:   /* zoom out: longer range */
             if(s->range_idx + 1U < RDR_RANGE_COUNT) ++s->range_idx;
+            break;
+        case BTN_DOWN: /* zoom in: shorter range */
+            if(s->range_idx > 0U) --s->range_idx;
             break;
         case BTN_LEFT:
             s->focus = (uint8_t)((s->focus + 1U) % RD03D_MAX_TARGETS);
@@ -665,7 +830,7 @@ static void rdr_ui_task_(void *arg)
         uint32_t now;
 
         if(xQueueReceive(s->buttons, &button, pdMS_TO_TICKS(RDR_TICK_MS)) == pdTRUE) {
-            if(!rdr_handle_button_(s, button.button)) {
+            if(!rdr_handle_button_(s, button.button, button.event)) {
                 rdr_exit_();
                 break;
             }
